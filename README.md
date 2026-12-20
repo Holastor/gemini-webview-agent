@@ -1,4 +1,4 @@
-# aistudio-local-agent
+# gemini-webview-agent
 
 A lightweight native desktop wrapper written in Rust that turns the **Google AI Studio** web interface into an autonomous local coding agent.
 
