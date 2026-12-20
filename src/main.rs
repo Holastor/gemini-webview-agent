@@ -336,9 +336,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                         app.tools_executed = false;
                         (had_tools, app.config.notify_on_complete)
                     };
-                    if had_tools && notify && !window.is_focused() {
+                    let focused = window.is_focused();
+                    if had_tools && notify && !focused {
                         window.request_user_attention(Some(UserAttentionType::Informational));
                         println!("[agent] Agent turn completed; requesting user attention");
+                    } else {
+                        println!(
+                            "[agent] Turn completed; notification skipped (had_tools={had_tools}, notify={notify}, focused={focused})"
+                        );
                     }
                 }
             },
@@ -479,6 +484,11 @@ fn handle_ipc_message(
             if proxy.send_event(UserEvent::TurnCompleted).is_err() {
                 eprintln!("[bridge] event loop is closed; dropping turn_completed");
             }
+        }
+        "turn_completion_timeout" => {
+            eprintln!(
+                "[bridge] turn-completion watcher timed out without observing generation; check the Stop/Run button detection in src/bridge.js"
+            );
         }
         "tool_batch" => handle_tool_batch(value, state, proxy, runtime),
         other => eprintln!("[bridge] ignoring unknown message type '{other}'"),

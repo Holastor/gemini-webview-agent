@@ -31,7 +31,6 @@
   const SUBMIT_WARNING_INTERVAL = 4;
   const CONFIG_REQUEST_RETRY_MS = 2000;
   const AUTO_INJECT_RETRY_MS = 2000;
-  const TURN_WATCH_INITIAL_DELAY_MS = 300;
   const TURN_COMPLETION_POLL_MS = 250;
   const TURN_SETTLE_MS = 800;
   const TURN_GENERATION_START_TIMEOUT_MS = 30000;
@@ -76,6 +75,13 @@
     'ms-run-button button[aria-label*="stop" i]',
     'button.stoppable-spinner',
     '.stoppable-spinner',
+  ];
+  const RUN_BUTTON_SELECTORS = [
+    'ms-run-button .run-button-label',
+    '.run-button-label',
+    'ms-run-button button',
+    'button.ctrl-enter-submits',
+    '.composer-send-button button',
   ];
   const LOG_PREFIX = '[aistudio-local-agent]';
   const AI_STUDIO_HOSTNAME = 'aistudio.google.com';
@@ -427,8 +433,7 @@
       try {
         await submitBatchOnce(batch, responsesById);
         log('Batch', batch.id, 'submitted on attempt', round);
-        armTurnCompletionWatch();
-        return;
+        return true;
       } catch (error) {
         const now = Date.now();
         const message = error && error.message ? error.message : String(error);
@@ -442,7 +447,7 @@
               'because its function-call cards disappeared:',
               message
             );
-            return;
+            return false;
           }
         } else {
           cardsUnavailableSince = 0;
@@ -500,7 +505,11 @@
 
     inflightBatches.delete(batchId);
     busy = true;
+    let submitted = false;
     submitBatchWithRetries(batch, responsesById)
+      .then((success) => {
+        submitted = success;
+      })
       .catch((error) => {
         warn(
           'Unexpected failure in the batch submission loop for',
@@ -510,6 +519,7 @@
       })
       .finally(() => {
         busy = false;
+        if (submitted) armTurnCompletionWatch();
       });
   }
 
@@ -1288,6 +1298,23 @@
         if (isVisibleElement(element)) return true;
       }
     }
+    // The main composer button is the most reliable indicator: its label is
+    // "Run" while idle and changes to "Stop" while a response is streaming.
+    // The text often includes extra shortcut/icon text, so match the word.
+    for (const selector of RUN_BUTTON_SELECTORS) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (!isVisibleElement(element)) continue;
+        const label = (
+          (element.getAttribute('aria-label') || '') +
+          ' ' +
+          (element.textContent || '')
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+        if (/\bstop\b/.test(label)) return true;
+      }
+    }
     for (const button of document.querySelectorAll('button')) {
       if (!isVisibleElement(button)) continue;
       const label = (button.getAttribute('aria-label') || button.textContent || '')
@@ -1308,46 +1335,89 @@
     }
   }
 
+  function postTurnCompletionTimeout() {
+    if (!window.ipc || typeof window.ipc.postMessage !== 'function') return;
+    try {
+      window.ipc.postMessage(JSON.stringify({ type: 'turn_completion_timeout' }));
+    } catch (_error) {
+      /* Diagnostics must never break the bridge. */
+    }
+  }
+
   async function watchTurnCompletion(cycle) {
     const startedAt = Date.now();
     let sawGenerating = false;
+    let observer = null;
 
-    for (;;) {
-      if (cycle !== completionCycle) return;
-      if (busy || inflightBatches.size > 0) return;
-      if (collectPendingCards().length > 0) return;
+    // Minimized Chromium WebViews can throttle timers heavily. DOM mutations
+    // from the streaming response still occur, so an observer catches the
+    // Run -> Stop transition even if a polling tick is delayed.
+    if (typeof MutationObserver === 'function') {
+      const target = document.documentElement || document.body;
+      if (target) {
+        try {
+          observer = new MutationObserver(() => {
+            if (sawGenerating) return;
+            try {
+              if (isGenerating()) sawGenerating = true;
+            } catch (_error) {
+              /* The polling loop remains as a fallback. */
+            }
+          });
+          observer.observe(target, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['class', 'aria-label', 'aria-disabled', 'disabled'],
+          });
+        } catch (_error) {
+          observer = null;
+        }
+      }
+    }
 
-      const generating = isGenerating();
-      if (generating) {
-        sawGenerating = true;
-      } else if (sawGenerating) {
-        await delay(TURN_SETTLE_MS);
+    try {
+      for (;;) {
         if (cycle !== completionCycle) return;
         if (busy || inflightBatches.size > 0) return;
         if (collectPendingCards().length > 0) return;
-        if (isGenerating()) {
+
+        const generating = isGenerating();
+        if (generating) {
           sawGenerating = true;
-          await delay(TURN_COMPLETION_POLL_MS);
-          continue;
+        } else if (sawGenerating) {
+          await delay(TURN_SETTLE_MS);
+          if (cycle !== completionCycle) return;
+          if (busy || inflightBatches.size > 0) return;
+          if (collectPendingCards().length > 0) return;
+          if (isGenerating()) {
+            sawGenerating = true;
+            await delay(TURN_COMPLETION_POLL_MS);
+            continue;
+          }
+          postTurnCompleted();
+          return;
+        } else if (Date.now() - startedAt > TURN_GENERATION_START_TIMEOUT_MS) {
+          warn(
+            'Turn-completion watcher timed out before generation started; no notification sent.'
+          );
+          postTurnCompletionTimeout();
+          return;
         }
-        postTurnCompleted();
-        return;
-      } else if (Date.now() - startedAt > TURN_GENERATION_START_TIMEOUT_MS) {
-        warn('Turn-completion watcher timed out before generation started; no notification sent.');
-        return;
+        await delay(TURN_COMPLETION_POLL_MS);
       }
-      await delay(TURN_COMPLETION_POLL_MS);
+    } finally {
+      if (observer) observer.disconnect();
     }
   }
 
   function armTurnCompletionWatch() {
     completionCycle += 1;
     const cycle = completionCycle;
-    setTimeout(() => {
-      watchTurnCompletion(cycle).catch((error) => {
-        warn('Turn-completion watcher failed:', error);
-      });
-    }, TURN_WATCH_INITIAL_DELAY_MS);
+    watchTurnCompletion(cycle).catch((error) => {
+      warn('Turn-completion watcher failed:', error);
+    });
   }
 
   const bridge = Object.freeze({

@@ -194,7 +194,7 @@ The bridge always adds a low-opacity floating **Re-apply AI setup** button and h
 
 ### Completion notifications
 
-After the bridge submits a tool-response turn it watches the page for generation activity (Stop controls/spinner selectors), waits 800 ms of idle time with no new tool cards, and posts `{"type":"turn_completed"}` to Rust. Rust requests taskbar/dock attention only if:
+After the bridge submits a tool-response turn it watches the page for generation activity: Stop controls/spinner selectors and the composer button whose `.run-button-label` changes from `Run` to `Stop`. A `MutationObserver` records that transition as well, so a minimized WebView's throttled timers cannot cause the busy state to be missed. After 800 ms of idle time with no new tool cards, the bridge posts `{"type":"turn_completed"}` to Rust. Rust requests taskbar/dock attention only if:
 
 - at least one tool batch was executed for this turn, and
 - `notify_on_complete` is enabled, and
@@ -333,7 +333,7 @@ Rust evaluates `window.__aistudioAgentBridge.deliver(payload)`:
 - **No tools are called** — confirm the page is actually `https://aistudio.google.com` (the bridge is inactive on other Google hosts), function declarations are present, and the model emitted a function-call card. Check the app console for `[bridge]` lines.
 - **Auto-injection logs missing fields** — open AI Studio's right-hand run-settings panel so the System instructions and Function calling controls are rendered, then press **Re-apply AI setup** or `Ctrl+Shift+I` and inspect the WebView console (`cargo run` is a debug build with devtools available). Google may have renamed a control; update the selectors near the top of `src/bridge.js`.
 - **A confirmation dialog appears for every tool call** — expected with `confirm_destructive` enabled. Turn it off in the launcher if you are working in a disposable workspace.
-- **No taskbar/dock notification** — notifications only fire after a tool-using turn, when the window is unfocused and `notify_on_complete` is enabled. If AI Studio changes its Stop-button UI, the completion watcher logs a timeout instead.
+- **No taskbar/dock notification** — notifications only fire after a tool-using turn, when the window is unfocused and `notify_on_complete` is enabled. Check the app console: `[agent] Turn completed; notification skipped (had_tools=…, notify=…, focused=…)` explains a skipped notification, while `[bridge] turn-completion watcher timed out without observing generation` means Google changed the Stop/Run button UI.
 - **"cannot open project directory"** — the argument must exist and be a directory; `--help` shows usage.
 - **`refusing to follow symlink`** — pass the real file's path inside the workspace.
 - **A command fails immediately** — commands run in the workspace root with stdin closed and no interactive shell. Use non-interactive flags (`--no-pager`, `-y`, …) and ensure tools such as `cmake`/`cargo` are on PATH.

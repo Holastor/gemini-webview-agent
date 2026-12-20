@@ -127,6 +127,21 @@ class FakeDocument {
       isConnected: true,
       getClientRects: () => [{ width: 12, height: 12 }],
     };
+    const document = this;
+    this.runButtonLabel = {
+      isConnected: true,
+      textContent: 'Run',
+      getAttribute: () => null,
+      getClientRects: () => [{ width: 40, height: 20 }],
+    };
+    this.runButton = {
+      isConnected: true,
+      get textContent() {
+        return document.runButtonLabel.textContent + ' Ctrl keyboard_return';
+      },
+      getAttribute: () => null,
+      getClientRects: () => [{ width: 40, height: 20 }],
+    };
   }
 
   querySelectorAll(selector) {
@@ -139,10 +154,24 @@ class FakeDocument {
     if (GENERATING_SELECTORS.has(selector)) {
       return this.generating ? [this.generatingMarker] : [];
     }
+    if (selector === 'ms-run-button .run-button-label' || selector === '.run-button-label') {
+      return [this.runButtonLabel];
+    }
+    if (
+      selector === 'ms-run-button button' ||
+      selector === 'button.ctrl-enter-submits' ||
+      selector === '.composer-send-button button'
+    ) {
+      return [this.runButton];
+    }
     if (selector === 'button') {
       return this.buttons;
     }
     return [];
+  }
+
+  setRunButtonLabel(label) {
+    this.runButtonLabel.textContent = label;
   }
 }
 
@@ -537,6 +566,34 @@ test('turn_completed is posted after the post-tool generation finishes', async (
     harness.messages.filter((message) => message.type === 'tool_batch').length,
     1,
     'turn completion must not re-post the tool batch'
+  );
+});
+
+test('turn_completed is detected from the Run -> Stop composer button label', async () => {
+  const harness = createHarness();
+  harness.addCard({ name: 'list_dir', args: { path: 'src' } });
+  const send = harness.addButton();
+
+  harness.poll();
+  harness.document.setRunButtonLabel('Stop');
+  harness.deliver(makeResults(harness.messages, 0));
+  await waitFor(() => send.clicks === 1);
+
+  await sleep(500);
+  assert.equal(
+    harness.messages.some((message) => message.type === 'turn_completed'),
+    false,
+    'Stop label must be treated as active generation'
+  );
+
+  harness.document.setRunButtonLabel('Run');
+  await waitFor(
+    () => harness.messages.some((message) => message.type === 'turn_completed'),
+    4000
+  );
+  assert.equal(
+    harness.messages.filter((message) => message.type === 'turn_completed').length,
+    1
   );
 });
 
