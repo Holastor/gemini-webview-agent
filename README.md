@@ -1,5 +1,7 @@
 # gemini-webview-agent
 
+[![CI](https://github.com/Holastor/gemini-webview-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Holastor/gemini-webview-agent/actions/workflows/ci.yml)
+
 A native desktop launcher and coding-agent wrapper for **Google AI Studio**, written in Rust. It embeds AI Studio in a native WebView (`tao` + `wry`), injects the agent's system instructions and function declarations into new chats, intercepts function-calling cards in the page DOM, executes the requested tools locally, and submits the results back to the chat automatically.
 
 No browser extension, userscript manager, HTTP proxy, or paid Gemini API key is needed: the agent runs on your normal AI Studio session inside a persistent WebView profile.
