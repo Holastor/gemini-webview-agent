@@ -25,5 +25,6 @@ rustc-ice-*.txt
 
 # Local WebView profile (cookies, Google session, caches) and agent logs
 /webview_data/
+/config.json
 /target/
 *.log

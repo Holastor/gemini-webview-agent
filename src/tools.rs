@@ -8,10 +8,12 @@
 use std::{
     fmt,
     fs::{self, File},
+    future::Future,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
-    process::Stdio,
-    sync::{Arc, Mutex},
+    pin::Pin,
+    process::{Command as StdCommand, Output as StdOutput, Stdio},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -30,12 +32,18 @@ const MAX_SEARCH_MATCHES: usize = 50;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Only the last 15 KiB of each command output stream is returned.
 const MAX_COMMAND_OUTPUT_BYTES: usize = 15 * 1024;
+/// Git tool output (status/diff/revert) keeps only the last 20 KiB per stream.
+const MAX_GIT_OUTPUT_BYTES: usize = 20 * 1024;
 /// Large/binary-ish files are not worth scanning line by line for code search.
 const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// Matching lines are clipped to this many characters in search results.
 const MAX_SEARCH_LINE_CHARS: usize = 500;
 /// Upper bound for one directory listing.
 const MAX_LIST_ENTRIES: usize = 1000;
+/// Maximum number of declarations returned by `get_outline`.
+const MAX_OUTLINE_ENTRIES: usize = 200;
+/// Signatures longer than this are clipped in `get_outline`.
+const MAX_OUTLINE_SIGNATURE_CHARS: usize = 240;
 /// Heavy/generated directories hidden from `list_dir` and code search.
 const EXCLUDED_DIR_NAMES: [&str; 4] = [".git", "target", "build", "node_modules"];
 
@@ -112,10 +120,44 @@ struct RunCommandArgs {
     command: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct EditFileArgs {
+    file_path: String,
+    old_text: String,
+    new_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitDiffArgs {
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    revert: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetOutlineArgs {
+    file_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManageFileArgs {
+    action: String,
+    source_path: String,
+    #[serde(default)]
+    dest_path: Option<String>,
+}
+
+/// Async callback used to ask the UI (and ultimately the user) to confirm a
+/// destructive tool call. It resolves to true only on explicit approval.
+pub type ConfirmFuture = Pin<Box<dyn Future<Output = bool> + Send + 'static>>;
+pub type ConfirmHandler = Arc<dyn Fn(String) -> ConfirmFuture + Send + Sync + 'static>;
+
 /// A cheap-to-clone handle to the local workspace tools.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Tools {
     root: Arc<PathBuf>,
+    confirm: Option<ConfirmHandler>,
 }
 
 impl Tools {
@@ -123,6 +165,17 @@ impl Tools {
     pub fn new(canonical_root: PathBuf) -> Self {
         Self {
             root: Arc::new(canonical_root),
+            confirm: None,
+        }
+    }
+
+    /// Creates a tool executor that asks for confirmation before destructive
+    /// calls (`write_file`, `edit_file`, `manage_file`, `git_diff(revert=true)`
+    /// and `run_command`).
+    pub fn with_confirmation(canonical_root: PathBuf, confirm: ConfirmHandler) -> Self {
+        Self {
+            root: Arc::new(canonical_root),
+            confirm: Some(confirm),
         }
     }
 
@@ -134,21 +187,44 @@ impl Tools {
     /// Executes a single function call. This method never panics for bad model
     /// input; failures are represented as `{"ok": false, "error": "..."}`.
     pub async fn execute(&self, name: &str, arguments: Value) -> Value {
-        match name {
-            "run_command" => self.run_command(arguments).await,
-            "list_dir" | "read_file" | "write_file" | "search_code" => {
-                let tools = self.clone();
-                let tool_name = name.to_owned();
-                match tokio::task::spawn_blocking(move || {
-                    tools.execute_blocking(&tool_name, arguments)
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(cause) => error_result(format!("tool '{name}' task failed: {cause}")),
+        if name == "run_command" {
+            return self.run_command(arguments).await;
+        }
+        if !matches!(
+            name,
+            "list_dir"
+                | "read_file"
+                | "write_file"
+                | "search_code"
+                | "edit_file"
+                | "git_diff"
+                | "get_outline"
+                | "manage_file"
+        ) {
+            return error_result(format!("unknown tool '{name}'"));
+        }
+
+        match self.confirmation_message(name, &arguments) {
+            Ok(Some(message)) => {
+                if let Err(cause) = self.confirm_action(message).await {
+                    eprintln!("[tool] {name} cancelled by the user");
+                    return error_result(cause.to_string());
                 }
             }
-            other => error_result(format!("unknown tool '{other}'")),
+            Ok(None) => {}
+            Err(cause) => {
+                eprintln!("[tool] {name} failed: {cause}");
+                return error_result(cause.to_string());
+            }
+        }
+
+        let tools = self.clone();
+        let tool_name = name.to_owned();
+        match tokio::task::spawn_blocking(move || tools.execute_blocking(&tool_name, arguments))
+            .await
+        {
+            Ok(result) => result,
+            Err(cause) => error_result(format!("tool '{name}' task failed: {cause}")),
         }
     }
 
@@ -166,6 +242,18 @@ impl Tools {
             "search_code" => {
                 parse_args::<SearchCodeArgs>(arguments).and_then(|args| self.search_code(&args))
             }
+            "edit_file" => {
+                parse_args::<EditFileArgs>(arguments).and_then(|args| self.edit_file(&args))
+            }
+            "git_diff" => {
+                parse_args::<GitDiffArgs>(arguments).and_then(|args| self.git_diff(&args))
+            }
+            "get_outline" => {
+                parse_args::<GetOutlineArgs>(arguments).and_then(|args| self.get_outline(&args))
+            }
+            "manage_file" => {
+                parse_args::<ManageFileArgs>(arguments).and_then(|args| self.manage_file(&args))
+            }
             other => Err(error(format!("unknown tool '{other}'"))),
         };
 
@@ -175,6 +263,88 @@ impl Tools {
                 eprintln!("[tool] {name} failed: {cause}");
                 error_result(cause.to_string())
             }
+        }
+    }
+
+    /// Builds the prompt for tools that change files or execute code.
+    fn confirmation_message(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Option<String>, ToolError> {
+        if self.confirm.is_none() {
+            return Ok(None);
+        }
+
+        let message = match name {
+            "write_file" => {
+                let args: WriteFileArgs = parse_args(arguments.clone())?;
+                Some(format!(
+                    "Allow the agent to write file '{}' ({} bytes)? Existing content at that path may be overwritten.",
+                    args.file_path,
+                    args.content.len()
+                ))
+            }
+            "edit_file" => {
+                let args: EditFileArgs = parse_args(arguments.clone())?;
+                Some(format!(
+                    "Allow the agent to edit file '{}' in place? {} character(s) will be replaced with {} character(s).",
+                    args.file_path,
+                    args.old_text.chars().count(),
+                    args.new_text.chars().count()
+                ))
+            }
+            "manage_file" => {
+                let args: ManageFileArgs = parse_args(arguments.clone())?;
+                match args.action.as_str() {
+                    "delete" => Some(format!(
+                        "Allow the agent to permanently delete '{}'?",
+                        args.source_path
+                    )),
+                    "move" => {
+                        let destination = args
+                            .dest_path
+                            .as_deref()
+                            .ok_or_else(|| error("dest_path is required for action 'move'"))?;
+                        Some(format!(
+                            "Allow the agent to move '{}' to '{}'?",
+                            args.source_path, destination
+                        ))
+                    }
+                    other => {
+                        return Err(error(format!(
+                            "unsupported action '{other}'; expected 'delete' or 'move'"
+                        )));
+                    }
+                }
+            }
+            "git_diff" => {
+                let args: GitDiffArgs = parse_args(arguments.clone())?;
+                if args.revert == Some(true) {
+                    let file_path = args
+                        .file_path
+                        .as_deref()
+                        .ok_or_else(|| error("file_path is required when revert is true"))?;
+                    Some(format!(
+                        "Discard all uncommitted changes to '{file_path}' with 'git checkout --'?"
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Ok(message)
+    }
+
+    async fn confirm_action(&self, message: String) -> Result<(), ToolError> {
+        let Some(confirm) = &self.confirm else {
+            return Ok(());
+        };
+        if confirm(message).await {
+            Ok(())
+        } else {
+            Err(error("Action cancelled by the user"))
         }
     }
 
@@ -328,6 +498,83 @@ impl Tools {
             )));
         }
         Ok(canonical)
+    }
+
+    /// Resolves a destination path that must not exist yet. Existing ancestor
+    /// directories are canonicalized and checked against the workspace root;
+    /// missing trailing components are appended verbatim. Missing directories
+    /// are not created here.
+    fn resolve_new_path(&self, raw: &str, label: &str) -> Result<PathBuf, ToolError> {
+        let relative = Self::normalize_relative(raw)?;
+        if relative.as_os_str().is_empty() {
+            return Err(error(format!("{label} must not be the workspace root")));
+        }
+
+        let root = self.root.as_path();
+        let components: Vec<Component<'_>> = relative.components().collect();
+        let mut current = root.to_path_buf();
+
+        for (index, component) in components.iter().enumerate() {
+            current.push(component.as_os_str());
+            let is_last = index + 1 == components.len();
+
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(error(format!(
+                            "refusing to follow symlink '{}'",
+                            self.relative_display(&current)
+                        )));
+                    }
+                    if is_last {
+                        return Err(error(format!(
+                            "destination '{}' already exists",
+                            self.relative_display(&current)
+                        )));
+                    }
+                    if !metadata.is_dir() {
+                        return Err(error(format!(
+                            "'{}' is not a directory",
+                            self.relative_display(&current)
+                        )));
+                    }
+
+                    let canonical = fs::canonicalize(&current)
+                        .map_err(|cause| self.io_error("resolve", &current, cause))?;
+                    if !canonical.starts_with(root) {
+                        return Err(error(format!(
+                            "path '{}' escapes the project workspace",
+                            self.relative_display(&current)
+                        )));
+                    }
+                }
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+                    let parent = current
+                        .parent()
+                        .ok_or_else(|| error("destination has no parent directory"))?;
+                    let canonical_parent = fs::canonicalize(parent)
+                        .map_err(|cause| self.io_error("resolve parent of", parent, cause))?;
+                    if !canonical_parent.starts_with(root) {
+                        return Err(error(format!(
+                            "path '{}' escapes the project workspace",
+                            self.relative_display(&current)
+                        )));
+                    }
+
+                    let mut target = canonical_parent;
+                    for missing in &components[index..] {
+                        target.push(missing.as_os_str());
+                    }
+                    return Ok(target);
+                }
+                Err(cause) => return Err(self.io_error("inspect", &current, cause)),
+            }
+        }
+
+        Err(error(format!(
+            "destination '{}' already exists",
+            self.relative_display(&current)
+        )))
     }
 
     fn relative_display(&self, path: &Path) -> String {
@@ -651,6 +898,335 @@ impl Tools {
     }
 
     // ---------------------------------------------------------------------
+    // edit_file
+    // ---------------------------------------------------------------------
+
+    fn edit_file(&self, args: &EditFileArgs) -> Result<Value, ToolError> {
+        if args.old_text.is_empty() {
+            return Err(error("old_text must not be empty"));
+        }
+
+        let file_path = self.resolve_existing(&args.file_path)?;
+        let metadata = fs::metadata(&file_path)
+            .map_err(|cause| self.io_error("inspect", &file_path, cause))?;
+        if !metadata.is_file() {
+            return Err(error(format!(
+                "'{}' is not a regular file",
+                self.relative_display(&file_path)
+            )));
+        }
+        let relative = self.relative_display(&file_path);
+
+        let content = fs::read_to_string(&file_path).map_err(|cause| {
+            if cause.kind() == io::ErrorKind::InvalidData {
+                error(format!("'{relative}' is not valid UTF-8 text"))
+            } else {
+                self.io_error("read", &file_path, cause)
+            }
+        })?;
+        if content.contains('\0') {
+            return Err(error(format!(
+                "'{relative}' appears to be a binary file (contains NUL bytes)"
+            )));
+        }
+
+        let occurrences = content.matches(&args.old_text).count();
+        if occurrences == 0 {
+            return Err(error("old_text not found in file"));
+        }
+        if occurrences > 1 {
+            return Err(error(
+                "old_text matched multiple times; include more surrounding context lines to make it unique",
+            ));
+        }
+
+        let updated = content.replacen(&args.old_text, &args.new_text, 1);
+        log_line(format!(
+            "edit_file -> '{relative}' (replace {} byte(s) with {} byte(s))",
+            args.old_text.len(),
+            args.new_text.len()
+        ));
+        fs::write(&file_path, updated.as_bytes())
+            .map_err(|cause| self.io_error("write", &file_path, cause))?;
+
+        Ok(json!({
+            "file_path": relative,
+            "replacements": 1,
+            "bytes_written": updated.len(),
+        }))
+    }
+
+    // ---------------------------------------------------------------------
+    // manage_file
+    // ---------------------------------------------------------------------
+
+    fn manage_file(&self, args: &ManageFileArgs) -> Result<Value, ToolError> {
+        match args.action.as_str() {
+            "delete" => {
+                let normalized = Self::normalize_relative(&args.source_path)?;
+                if normalized.as_os_str().is_empty() {
+                    return Err(error("cannot delete the workspace root"));
+                }
+
+                let source = self.resolve_existing(&args.source_path)?;
+                let relative = self.relative_display(&source);
+                let metadata = fs::metadata(&source)
+                    .map_err(|cause| self.io_error("inspect", &source, cause))?;
+
+                if metadata.is_file() {
+                    log_line(format!("manage_file delete -> '{relative}' (file)"));
+                    fs::remove_file(&source)
+                        .map_err(|cause| self.io_error("delete", &source, cause))?;
+                    Ok(json!({
+                        "action": "delete",
+                        "path": relative,
+                        "kind": "file",
+                    }))
+                } else if metadata.is_dir() {
+                    let mut entries = fs::read_dir(&source)
+                        .map_err(|cause| self.io_error("read directory", &source, cause))?;
+                    match entries.next() {
+                        Some(Ok(_)) => {
+                            return Err(error(format!(
+                                "directory '{relative}' is not empty; only files and empty directories can be deleted"
+                            )));
+                        }
+                        Some(Err(cause)) => {
+                            return Err(self.io_error("read directory", &source, cause));
+                        }
+                        None => {}
+                    }
+                    log_line(format!(
+                        "manage_file delete -> '{relative}' (empty directory)"
+                    ));
+                    fs::remove_dir(&source)
+                        .map_err(|cause| self.io_error("delete", &source, cause))?;
+                    Ok(json!({
+                        "action": "delete",
+                        "path": relative,
+                        "kind": "directory",
+                    }))
+                } else {
+                    Err(error(format!(
+                        "'{relative}' is neither a regular file nor a directory"
+                    )))
+                }
+            }
+            "move" => {
+                let normalized_source = Self::normalize_relative(&args.source_path)?;
+                if normalized_source.as_os_str().is_empty() {
+                    return Err(error("cannot move the workspace root"));
+                }
+                let destination_raw = args
+                    .dest_path
+                    .as_deref()
+                    .ok_or_else(|| error("dest_path is required for action 'move'"))?;
+                let normalized_destination = Self::normalize_relative(destination_raw)?;
+                if normalized_destination.as_os_str().is_empty() {
+                    return Err(error("dest_path must not be the workspace root"));
+                }
+
+                let source = self.resolve_existing(&args.source_path)?;
+                let source_relative = self.relative_display(&source);
+                let source_metadata = fs::metadata(&source)
+                    .map_err(|cause| self.io_error("inspect", &source, cause))?;
+                let destination = self.resolve_new_path(destination_raw, "dest_path")?;
+
+                if source_metadata.is_dir() {
+                    let mut ancestor = destination.parent();
+                    while let Some(candidate) = ancestor {
+                        if let Ok(canonical) = fs::canonicalize(candidate) {
+                            if canonical.starts_with(&source) {
+                                return Err(error(
+                                    "cannot move a directory into one of its own subdirectories",
+                                ));
+                            }
+                            break;
+                        }
+                        ancestor = candidate.parent();
+                    }
+                }
+
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent).map_err(|cause| {
+                        self.io_error("create parent directory for", &destination, cause)
+                    })?;
+                }
+                let destination_relative = self.relative_display(&destination);
+                log_line(format!(
+                    "manage_file move -> '{source_relative}' -> '{destination_relative}'"
+                ));
+                fs::rename(&source, &destination)
+                    .map_err(|cause| self.io_error("move", &source, cause))?;
+
+                Ok(json!({
+                    "action": "move",
+                    "source": source_relative,
+                    "destination": destination_relative,
+                }))
+            }
+            other => Err(error(format!(
+                "unsupported action '{other}'; expected 'delete' or 'move'"
+            ))),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // get_outline
+    // ---------------------------------------------------------------------
+
+    fn get_outline(&self, args: &GetOutlineArgs) -> Result<Value, ToolError> {
+        let file_path = self.resolve_existing(&args.file_path)?;
+        let metadata = fs::metadata(&file_path)
+            .map_err(|cause| self.io_error("inspect", &file_path, cause))?;
+        if !metadata.is_file() {
+            return Err(error(format!(
+                "'{}' is not a regular file",
+                self.relative_display(&file_path)
+            )));
+        }
+        let relative = self.relative_display(&file_path);
+        let patterns = outline_patterns();
+        let file =
+            File::open(&file_path).map_err(|cause| self.io_error("open", &file_path, cause))?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut line_number = 0_usize;
+        let mut outline: Vec<Value> = Vec::new();
+        let mut truncated = false;
+
+        loop {
+            line.clear();
+            let bytes_read = reader.read_line(&mut line).map_err(|cause| {
+                if cause.kind() == io::ErrorKind::InvalidData {
+                    error(format!("'{relative}' is not valid UTF-8 text"))
+                } else {
+                    self.io_error("read", &file_path, cause)
+                }
+            })?;
+            if bytes_read == 0 {
+                break;
+            }
+            if line.contains('\0') {
+                return Err(error(format!(
+                    "'{relative}' appears to be a binary file (contains NUL bytes)"
+                )));
+            }
+            line_number += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || is_outline_comment_line(trimmed) {
+                continue;
+            }
+            let Some(signature) = outline_signature(trimmed, patterns) else {
+                continue;
+            };
+            if outline.len() >= MAX_OUTLINE_ENTRIES {
+                truncated = true;
+                break;
+            }
+            outline.push(json!({
+                "line": line_number,
+                "signature": signature,
+            }));
+        }
+
+        Ok(json!({
+            "file_path": relative,
+            "outline": outline,
+            "count": outline.len(),
+            "truncated": truncated,
+            "limit": MAX_OUTLINE_ENTRIES,
+        }))
+    }
+
+    // ---------------------------------------------------------------------
+    // git_diff
+    // ---------------------------------------------------------------------
+
+    fn git_diff(&self, args: &GitDiffArgs) -> Result<Value, ToolError> {
+        if args.revert == Some(true) {
+            let raw = args
+                .file_path
+                .as_deref()
+                .ok_or_else(|| error("file_path is required when revert is true"))?;
+            let normalized = Self::normalize_relative(raw)?;
+            if normalized.as_os_str().is_empty() {
+                return Err(error("file_path must name a file"));
+            }
+            // `resolve_for_write` validates parents/symlinks and also works for a
+            // file that was deleted from the worktree but still exists in HEAD.
+            let target = self.resolve_for_write(raw)?;
+            let git_path = self.relative_display(&target);
+            log_line(format!("git_diff revert -> '{git_path}'"));
+            let output = self.run_git(&["checkout", "--", &git_path])?;
+            if !output.status.success() {
+                return Err(git_failure("checkout", &output));
+            }
+            let (stdout, stdout_truncated) = tail_text(&output.stdout, MAX_GIT_OUTPUT_BYTES);
+            let (stderr, stderr_truncated) = tail_text(&output.stderr, MAX_GIT_OUTPUT_BYTES);
+            return Ok(json!({
+                "reverted": git_path,
+                "exit_code": output.status.code(),
+                "stdout": stdout,
+                "stderr": stderr,
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+            }));
+        }
+
+        let file_path = match args.file_path.as_deref() {
+            Some(raw) => {
+                if raw.is_empty() {
+                    return Err(error("file_path must not be empty"));
+                }
+                let normalized = Self::normalize_relative(raw)?;
+                if normalized.as_os_str().is_empty() {
+                    return Err(error("file_path must not be empty"));
+                }
+                Some(slash_relative(&normalized))
+            }
+            None => None,
+        };
+
+        let status_output = self.run_git(&["status", "--short"])?;
+        if !status_output.status.success() {
+            return Err(git_failure("status", &status_output));
+        }
+        let diff_arguments: Vec<String> = match &file_path {
+            Some(file_path) => vec!["diff".to_owned(), "--".to_owned(), file_path.clone()],
+            None => vec!["diff".to_owned()],
+        };
+        let diff_refs: Vec<&str> = diff_arguments.iter().map(String::as_str).collect();
+        let diff_output = self.run_git(&diff_refs)?;
+        if !diff_output.status.success() {
+            return Err(git_failure("diff", &diff_output));
+        }
+
+        let (status, status_truncated) = tail_text(&status_output.stdout, MAX_GIT_OUTPUT_BYTES);
+        let (diff, diff_truncated) = tail_text(&diff_output.stdout, MAX_GIT_OUTPUT_BYTES);
+        Ok(json!({
+            "file_path": file_path,
+            "status": status,
+            "diff": diff,
+            "status_truncated": status_truncated,
+            "diff_truncated": diff_truncated,
+            "output_limit_bytes": MAX_GIT_OUTPUT_BYTES,
+        }))
+    }
+
+    fn run_git(&self, arguments: &[&str]) -> Result<StdOutput, ToolError> {
+        StdCommand::new("git")
+            .args(arguments)
+            .current_dir(self.root.as_path())
+            .env("GIT_PAGER", "cat")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|cause| error(format!("failed to run git: {cause}")))
+    }
+
+    // ---------------------------------------------------------------------
     // search_code
     // ---------------------------------------------------------------------
 
@@ -781,6 +1357,17 @@ impl Tools {
             Err(cause) => return error_result(cause.to_string()),
         };
 
+        if let Err(cause) = self
+            .confirm_action(format!(
+                "Allow the agent to run this shell command in the project workspace?\n\n{}",
+                clip_dialog_text(&args.command)
+            ))
+            .await
+        {
+            eprintln!("[tool] run_command cancelled by the user");
+            return error_result(cause.to_string());
+        }
+
         log_line(format!("run_command -> {}", args.command));
         match self.execute_shell(&args.command).await {
             Ok(result) => {
@@ -894,6 +1481,215 @@ struct DirEntryInfo {
     kind: &'static str,
     rank: u8,
     size: Option<u64>,
+}
+
+struct OutlinePatterns {
+    rust_impl: Regex,
+    rust_fn: Regex,
+    rust_type: Regex,
+    python_class: Regex,
+    python_def: Regex,
+    cpp_template: Regex,
+    cpp_type: Regex,
+    js_class: Regex,
+    js_function: Regex,
+    js_arrow: Regex,
+    cpp_function: Regex,
+    js_method: Regex,
+}
+
+fn outline_patterns() -> &'static OutlinePatterns {
+    static PATTERNS: OnceLock<OutlinePatterns> = OnceLock::new();
+    PATTERNS.get_or_init(|| OutlinePatterns {
+        rust_impl: Regex::new(r"^\s*(?:unsafe\s+)?impl\b").expect("valid rust impl regex"),
+        rust_fn: Regex::new(
+            r#"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+[A-Za-z_]\w*"#,
+        )
+        .expect("valid rust fn regex"),
+        rust_type: Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:struct|enum|union|trait|type)\s+[A-Za-z_]\w*",
+        )
+        .expect("valid rust type regex"),
+        python_class: Regex::new(r"^\s*class\s+[A-Za-z_]\w*")
+            .expect("valid python class regex"),
+        python_def: Regex::new(r"^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(")
+            .expect("valid python def regex"),
+        cpp_template: Regex::new(r"^\s*template\s*<").expect("valid cpp template regex"),
+        cpp_type: Regex::new(
+            r"^\s*(?:(?:typedef\s+)?(?:struct|class|enum(?:\s+(?:class|struct))?|union)\s+[A-Za-z_]\w*|namespace\s+[A-Za-z_]\w*(?:::\w+)*)",
+        )
+        .expect("valid cpp type regex"),
+        js_class: Regex::new(
+            r"^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:class|interface|enum|type)\s+[A-Za-z_$][\w$]*",
+        )
+        .expect("valid js class regex"),
+        js_function: Regex::new(
+            r"^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*\(",
+        )
+        .expect("valid js function regex"),
+        js_arrow: Regex::new(
+            r"^\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
+        )
+        .expect("valid js arrow regex"),
+        cpp_function: Regex::new(
+            r"^\s*(?:template\s*<[^>]*>\s*)?(?:(?:inline|static|virtual|explicit|constexpr|consteval|constinit|friend|extern|__inline|__forceinline|__declspec\s*\([^)]*\))\s+)*(?:[A-Za-z_]\w*(?:::\w+)*(?:\s*<[^;{}()]*>)?\s*[*&]*\s+)+(?:[A-Za-z_]\w*(?:<[^;{}()]*>)?(?:::\w+(?:<[^;{}()]*>)?)*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept(?:\s*\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?:->\s*[^;{]+)?[;{].*$",
+        )
+        .expect("valid cpp function regex"),
+        js_method: Regex::new(
+            r"^\s*(?:(?:public|private|protected|static|async|readonly|abstract|override|declare)\s+)*(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?::\s*[^={;]+)?\{.*$",
+        )
+        .expect("valid js method regex"),
+    })
+}
+
+fn is_outline_comment_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("<!--")
+}
+
+fn is_js_control_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "for"
+            | "while"
+            | "switch"
+            | "catch"
+            | "with"
+            | "function"
+            | "return"
+            | "throw"
+            | "do"
+            | "else"
+            | "try"
+            | "finally"
+            | "case"
+            | "new"
+            | "typeof"
+            | "delete"
+            | "void"
+            | "yield"
+            | "await"
+            | "super"
+            | "import"
+            | "export"
+    )
+}
+
+fn is_cpp_statement_word(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "switch"
+            | "case"
+            | "catch"
+            | "try"
+            | "do"
+            | "return"
+            | "throw"
+            | "co_return"
+            | "co_await"
+            | "co_yield"
+            | "delete"
+            | "new"
+            | "sizeof"
+            | "alignof"
+            | "decltype"
+            | "using"
+            | "typedef"
+            | "static_assert"
+            | "goto"
+            | "break"
+            | "continue"
+    )
+}
+
+fn outline_signature(line: &str, patterns: &OutlinePatterns) -> Option<String> {
+    let mut matched = patterns.rust_impl.is_match(line)
+        || patterns.rust_fn.is_match(line)
+        || patterns.rust_type.is_match(line)
+        || patterns.python_class.is_match(line)
+        || patterns.python_def.is_match(line)
+        || patterns.cpp_template.is_match(line)
+        || patterns.cpp_type.is_match(line)
+        || patterns.js_class.is_match(line)
+        || patterns.js_function.is_match(line)
+        || patterns.js_arrow.is_match(line);
+
+    if !matched && patterns.cpp_function.is_match(line) {
+        let first_word = line.split_whitespace().next().unwrap_or_default();
+        matched = !is_cpp_statement_word(first_word);
+    }
+    if !matched {
+        if let Some(name) = patterns
+            .js_method
+            .captures(line)
+            .and_then(|captures| captures.get(1))
+        {
+            matched = !is_js_control_keyword(name.as_str());
+        }
+    }
+
+    if !matched {
+        return None;
+    }
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(clip_chars(&collapsed, MAX_OUTLINE_SIGNATURE_CHARS))
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    clipped.push_str("...");
+    clipped
+}
+
+fn clip_dialog_text(text: &str) -> String {
+    clip_chars(text.trim(), 600)
+}
+
+fn slash_relative(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn git_failure(action: &str, output: &StdOutput) -> ToolError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim().to_owned()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        "no output".to_owned()
+    };
+    let code = output
+        .status
+        .code()
+        .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+    error(format!(
+        "git {action} failed (exit code {code}): {}",
+        clip_chars(&detail, 600)
+    ))
+}
+
+fn tail_text(bytes: &[u8], limit: usize) -> (String, bool) {
+    if bytes.len() <= limit {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    let mut start = bytes.len() - limit;
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    (String::from_utf8_lossy(&bytes[start..]).into_owned(), true)
 }
 
 fn validate_platform_component(component: &std::ffi::OsStr) -> Result<(), ToolError> {
@@ -1170,6 +1966,7 @@ fn error_result(message: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
 
     fn workspace() -> (TempDir, Tools) {
@@ -1513,6 +2310,466 @@ mod tests {
         let content = fs::read_to_string(tools.root().join("quoted dir").join("quoted file.txt"))
             .expect("read quoted file");
         assert_eq!(content.trim(), "quoted-ok");
+    }
+
+    #[tokio::test]
+    async fn edit_file_requires_exactly_one_match() {
+        let (_directory, tools) = workspace();
+        fs::write(tools.root().join("edit.txt"), "alpha\nbeta\ngamma\nbeta\n")
+            .expect("write test file");
+
+        let missing = tools
+            .execute(
+                "edit_file",
+                json!({"file_path": "edit.txt", "old_text": "missing", "new_text": "x"}),
+            )
+            .await;
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["error"], "old_text not found in file");
+
+        let multiple = tools
+            .execute(
+                "edit_file",
+                json!({"file_path": "edit.txt", "old_text": "beta", "new_text": "BETA"}),
+            )
+            .await;
+        assert_eq!(multiple["ok"], false);
+        assert_eq!(
+            multiple["error"],
+            "old_text matched multiple times; include more surrounding context lines to make it unique"
+        );
+        assert_eq!(
+            fs::read_to_string(tools.root().join("edit.txt")).expect("read unchanged file"),
+            "alpha\nbeta\ngamma\nbeta\n"
+        );
+
+        let single = tools
+            .execute(
+                "edit_file",
+                json!({
+                    "file_path": "edit.txt",
+                    "old_text": "alpha\nbeta",
+                    "new_text": "ALPHA\nBETA"
+                }),
+            )
+            .await;
+        assert_eq!(single["ok"], true);
+        assert_eq!(single["replacements"], 1);
+        assert_eq!(
+            fs::read_to_string(tools.root().join("edit.txt")).expect("read edited file"),
+            "ALPHA\nBETA\ngamma\nbeta\n"
+        );
+
+        let empty_needle = tools
+            .execute(
+                "edit_file",
+                json!({"file_path": "edit.txt", "old_text": "", "new_text": "x"}),
+            )
+            .await;
+        assert_eq!(empty_needle["ok"], false);
+        assert!(empty_needle["error"]
+            .as_str()
+            .expect("error")
+            .contains("old_text"));
+
+        let escaped = tools
+            .execute(
+                "edit_file",
+                json!({"file_path": "../outside.txt", "old_text": "a", "new_text": "b"}),
+            )
+            .await;
+        assert_eq!(escaped["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn get_outline_extracts_rust_and_cpp_declarations() {
+        let (_directory, tools) = workspace();
+        let rust_source = r#"pub struct Widget<T> {
+    value: T,
+}
+impl<T> Widget<T> {
+    pub fn new(value: T) -> Self {
+        Self { value }
+    }
+    async fn run(&self) {}
+}
+pub trait Runner {
+    fn run(&self);
+}
+pub type Alias = Widget<i32>;
+fn helper(x: i32) -> i32 {
+    if x > 0 {
+        return x;
+    }
+    return x + 1;
+}
+// fn commented_out() {}
+"#;
+        fs::write(tools.root().join("sample.rs"), rust_source).expect("write Rust sample");
+        let rust = tools
+            .execute("get_outline", json!({"file_path": "sample.rs"}))
+            .await;
+        assert_eq!(rust["ok"], true);
+        let entries = rust["outline"].as_array().expect("outline array");
+        let lines: Vec<u64> = entries
+            .iter()
+            .map(|entry| entry["line"].as_u64().expect("line"))
+            .collect();
+        assert_eq!(lines, vec![1, 4, 5, 8, 10, 11, 13, 14]);
+        assert_eq!(entries[0]["signature"], "pub struct Widget<T> {");
+        assert_eq!(entries[1]["signature"], "impl<T> Widget<T> {");
+        assert_eq!(entries[2]["signature"], "pub fn new(value: T) -> Self {");
+        assert_eq!(entries[3]["signature"], "async fn run(&self) {}");
+        assert_eq!(entries[4]["signature"], "pub trait Runner {");
+        assert_eq!(entries[5]["signature"], "fn run(&self);");
+        assert_eq!(entries[6]["signature"], "pub type Alias = Widget<i32>;");
+        assert_eq!(entries[7]["signature"], "fn helper(x: i32) -> i32 {");
+        assert_eq!(rust["truncated"], false);
+
+        let cpp_source = r#"namespace demo {
+template <typename T>
+class Box {
+public:
+    inline T get() const { return value_; }
+    void set(const T& value) { value_ = value; }
+private:
+    T value_;
+};
+inline int add(int a, int b) { return a + b; }
+int Box<int>::count() const { return 0; }
+}
+"#;
+        fs::write(tools.root().join("sample.cpp"), cpp_source).expect("write C++ sample");
+        let cpp = tools
+            .execute("get_outline", json!({"file_path": "sample.cpp"}))
+            .await;
+        assert_eq!(cpp["ok"], true);
+        let entries = cpp["outline"].as_array().expect("outline array");
+        let lines: Vec<u64> = entries
+            .iter()
+            .map(|entry| entry["line"].as_u64().expect("line"))
+            .collect();
+        assert_eq!(lines, vec![1, 2, 3, 5, 6, 10, 11]);
+        assert!(entries
+            .iter()
+            .all(|entry| !entry["signature"].as_str().unwrap().starts_with("private")));
+        assert_eq!(
+            entries[4]["signature"],
+            "void set(const T& value) { value_ = value; }"
+        );
+        assert_eq!(
+            entries[6]["signature"],
+            "int Box<int>::count() const { return 0; }"
+        );
+
+        let escaped = tools
+            .execute("get_outline", json!({"file_path": "../outside.rs"}))
+            .await;
+        assert_eq!(escaped["ok"], false);
+
+        let mut many = String::new();
+        for index in 0..(MAX_OUTLINE_ENTRIES + 5) {
+            many.push_str(&format!("fn generated_{index}() {{}}\n"));
+        }
+        fs::write(tools.root().join("many.rs"), many).expect("write many functions");
+        let many_result = tools
+            .execute("get_outline", json!({"file_path": "many.rs"}))
+            .await;
+        assert_eq!(many_result["ok"], true);
+        assert_eq!(many_result["count"], MAX_OUTLINE_ENTRIES);
+        assert_eq!(many_result["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn manage_file_deletes_and_moves_within_the_workspace() {
+        let (_directory, tools) = workspace();
+        fs::create_dir_all(tools.root().join("empty_dir")).expect("create empty dir");
+        fs::create_dir_all(tools.root().join("full_dir")).expect("create full dir");
+        fs::write(tools.root().join("full_dir/keep.txt"), "keep").expect("write kept file");
+        fs::write(tools.root().join("old.txt"), "move me").expect("write move source");
+
+        fs::write(tools.root().join("delete_me.txt"), "bye").expect("write delete target");
+        let deleted_file = tools
+            .execute(
+                "manage_file",
+                json!({"action": "delete", "source_path": "delete_me.txt"}),
+            )
+            .await;
+        assert_eq!(deleted_file["ok"], true);
+        assert_eq!(deleted_file["kind"], "file");
+        assert!(!tools.root().join("delete_me.txt").exists());
+
+        let deleted_dir = tools
+            .execute(
+                "manage_file",
+                json!({"action": "delete", "source_path": "empty_dir"}),
+            )
+            .await;
+        assert_eq!(deleted_dir["ok"], true);
+        assert_eq!(deleted_dir["kind"], "directory");
+        assert!(!tools.root().join("empty_dir").exists());
+
+        let non_empty = tools
+            .execute(
+                "manage_file",
+                json!({"action": "delete", "source_path": "full_dir"}),
+            )
+            .await;
+        assert_eq!(non_empty["ok"], false);
+        assert!(non_empty["error"]
+            .as_str()
+            .expect("error")
+            .contains("not empty"));
+        assert!(tools.root().join("full_dir/keep.txt").exists());
+
+        let root_delete = tools
+            .execute(
+                "manage_file",
+                json!({"action": "delete", "source_path": "."}),
+            )
+            .await;
+        assert_eq!(root_delete["ok"], false);
+
+        let moved = tools
+            .execute(
+                "manage_file",
+                json!({
+                    "action": "move",
+                    "source_path": "old.txt",
+                    "dest_path": "nested/dir/renamed.txt"
+                }),
+            )
+            .await;
+        assert_eq!(moved["ok"], true);
+        assert!(!tools.root().join("old.txt").exists());
+        assert_eq!(
+            fs::read_to_string(tools.root().join("nested/dir/renamed.txt"))
+                .expect("read moved file"),
+            "move me"
+        );
+
+        let moved_dir = tools
+            .execute(
+                "manage_file",
+                json!({
+                    "action": "move",
+                    "source_path": "full_dir",
+                    "dest_path": "nested/moved_dir"
+                }),
+            )
+            .await;
+        assert_eq!(moved_dir["ok"], true);
+        assert!(tools.root().join("nested/moved_dir/keep.txt").is_file());
+
+        let into_self = tools
+            .execute(
+                "manage_file",
+                json!({
+                    "action": "move",
+                    "source_path": "nested",
+                    "dest_path": "nested/inside"
+                }),
+            )
+            .await;
+        assert_eq!(into_self["ok"], false);
+
+        let missing_destination = tools
+            .execute(
+                "manage_file",
+                json!({"action": "move", "source_path": "nested/dir/renamed.txt"}),
+            )
+            .await;
+        assert_eq!(missing_destination["ok"], false);
+
+        let existing_destination = tools
+            .execute(
+                "manage_file",
+                json!({
+                    "action": "move",
+                    "source_path": "nested/dir/renamed.txt",
+                    "dest_path": "nested/moved_dir/keep.txt"
+                }),
+            )
+            .await;
+        assert_eq!(existing_destination["ok"], false);
+
+        fs::write(tools.root().join("escape.txt"), "safe").expect("write escape test file");
+        for arguments in [
+            json!({"action": "move", "source_path": "escape.txt", "dest_path": "../outside.txt"}),
+            json!({"action": "move", "source_path": "../outside.txt", "dest_path": "x.txt"}),
+            json!({"action": "delete", "source_path": "../outside.txt"}),
+            json!({"action": "unknown", "source_path": "escape.txt"}),
+        ] {
+            let result = tools.execute("manage_file", arguments).await;
+            assert_eq!(result["ok"], false);
+        }
+        assert!(tools.root().join("escape.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn git_diff_reports_changes_and_reverts_a_file() {
+        let (_directory, tools) = workspace();
+        let git_available = StdCommand::new("git")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !git_available {
+            return;
+        }
+
+        let git = |arguments: &[&str]| {
+            let output = StdCommand::new("git")
+                .args(arguments)
+                .current_dir(tools.root())
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {arguments:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "agent@example.invalid"]);
+        git(&["config", "user.name", "Agent Tests"]);
+        fs::write(tools.root().join("tracked.txt"), "before\n").expect("write tracked file");
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        fs::write(tools.root().join("tracked.txt"), "after\n").expect("modify tracked file");
+        let diff = tools
+            .execute("git_diff", json!({"file_path": "tracked.txt"}))
+            .await;
+        assert_eq!(diff["ok"], true);
+        assert!(diff["status"]
+            .as_str()
+            .expect("status")
+            .contains("tracked.txt"));
+        let patch = diff["diff"].as_str().expect("diff");
+        assert!(patch.contains("-before"));
+        assert!(patch.contains("+after"));
+        assert_eq!(diff["diff_truncated"], false);
+
+        let missing_path = tools.execute("git_diff", json!({"revert": true})).await;
+        assert_eq!(missing_path["ok"], false);
+        assert!(missing_path["error"]
+            .as_str()
+            .expect("error")
+            .contains("file_path"));
+
+        let escaped = tools
+            .execute(
+                "git_diff",
+                json!({"file_path": "../outside.txt", "revert": true}),
+            )
+            .await;
+        assert_eq!(escaped["ok"], false);
+
+        let reverted = tools
+            .execute(
+                "git_diff",
+                json!({"file_path": "tracked.txt", "revert": true}),
+            )
+            .await;
+        assert_eq!(reverted["ok"], true);
+        assert_eq!(reverted["reverted"], "tracked.txt");
+        let reverted_contents =
+            fs::read_to_string(tools.root().join("tracked.txt")).expect("read reverted file");
+        assert_eq!(reverted_contents.replace("\r\n", "\n"), "before\n");
+    }
+
+    #[tokio::test]
+    async fn confirmation_handler_blocks_cancelled_destructive_calls() {
+        let (_directory, tools) = workspace();
+        fs::write(tools.root().join("guard.txt"), "original\n").expect("write guard file");
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let allow = Arc::new(AtomicBool::new(false));
+        let prompts_for_handler = Arc::clone(&prompts);
+        let allow_for_handler = Arc::clone(&allow);
+        let handler: ConfirmHandler = Arc::new(move |message| {
+            prompts_for_handler
+                .lock()
+                .expect("prompt lock")
+                .push(message);
+            let allow = Arc::clone(&allow_for_handler);
+            Box::pin(async move { allow.load(Ordering::SeqCst) })
+        });
+        let confirmed = Tools::with_confirmation(tools.root().to_path_buf(), handler);
+
+        let read = confirmed
+            .execute("read_file", json!({"file_path": "guard.txt"}))
+            .await;
+        assert_eq!(read["ok"], true);
+        assert!(prompts.lock().expect("prompt lock").is_empty());
+
+        let write = confirmed
+            .execute(
+                "write_file",
+                json!({"file_path": "guard.txt", "content": "overwritten\n"}),
+            )
+            .await;
+        assert_eq!(write["ok"], false);
+        assert!(write["error"]
+            .as_str()
+            .expect("error")
+            .contains("cancelled"));
+        assert_eq!(
+            fs::read_to_string(tools.root().join("guard.txt")).expect("read unchanged guard"),
+            "original\n"
+        );
+
+        let edit = confirmed
+            .execute(
+                "edit_file",
+                json!({"file_path": "guard.txt", "old_text": "original", "new_text": "changed"}),
+            )
+            .await;
+        assert_eq!(edit["ok"], false);
+        let delete = confirmed
+            .execute(
+                "manage_file",
+                json!({"action": "delete", "source_path": "guard.txt"}),
+            )
+            .await;
+        assert_eq!(delete["ok"], false);
+        let git_revert = confirmed
+            .execute(
+                "git_diff",
+                json!({"file_path": "guard.txt", "revert": true}),
+            )
+            .await;
+        assert_eq!(git_revert["ok"], false);
+        let command = confirmed
+            .execute(
+                "run_command",
+                json!({"command": "echo should-not-run>prompt_cancelled.txt"}),
+            )
+            .await;
+        assert_eq!(command["ok"], false);
+        assert!(!tools.root().join("prompt_cancelled.txt").exists());
+        assert!(tools.root().join("guard.txt").is_file());
+        assert_eq!(prompts.lock().expect("prompt lock").len(), 5);
+        let recorded = prompts.lock().expect("prompt lock").clone();
+        assert!(recorded
+            .iter()
+            .any(|message| message.contains("git checkout --")));
+        assert!(recorded
+            .iter()
+            .any(|message| message.contains("shell command")));
+
+        allow.store(true, Ordering::SeqCst);
+        let allowed = confirmed
+            .execute(
+                "write_file",
+                json!({"file_path": "guard.txt", "content": "confirmed\n"}),
+            )
+            .await;
+        assert_eq!(allowed["ok"], true);
+        assert_eq!(
+            fs::read_to_string(tools.root().join("guard.txt")).expect("read confirmed file"),
+            "confirmed\n"
+        );
     }
 
     #[cfg(windows)]

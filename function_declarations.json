@@ -37,7 +37,7 @@
   },
   {
     "name": "write_file",
-    "description": "Create or overwrite a UTF-8 text file inside the workspace. Missing parent directories are created. The write is logged to the local console before it happens. The entire file is replaced by content, so always provide the complete desired file contents.",
+    "description": "Create or overwrite an entire UTF-8 text file inside the workspace. Missing parent directories are created. The write is logged to the local console before it happens and may require native user confirmation. The entire file is replaced by content, so always provide the complete desired file contents. For a small change to an existing file, prefer edit_file.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -73,7 +73,7 @@
   },
   {
     "name": "run_command",
-    "description": "Execute a non-interactive shell command in the project workspace root (cmd.exe /D /S /C on Windows, sh -c on Unix), for example a build or test command. The command times out after 60 seconds, and a timed-out process tree is terminated. stdout and stderr each keep only their last 15 KiB, with truncation flags. Returns exit_code, stdout, stderr, timed_out, success, stdout_truncated, and stderr_truncated. A nonzero exit code is reported as success=false; a timeout additionally yields ok=false plus a message. Check exit_code and success before assuming the command worked.",
+    "description": "Execute a non-interactive shell command in the project workspace root (cmd.exe /D /S /C on Windows, sh -c on Unix), for example a build or test command. The command may require native user confirmation and times out after 60 seconds; a timed-out process tree is terminated. stdout and stderr each keep only their last 15 KiB, with truncation flags. Returns exit_code, stdout, stderr, timed_out, success, stdout_truncated, and stderr_truncated. A nonzero exit code is reported as success=false; a timeout additionally yields ok=false plus a message. Check exit_code and success before assuming the command worked.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -83,6 +83,83 @@
         }
       },
       "required": ["command"]
+    }
+  },
+  {
+    "name": "edit_file",
+    "description": "Replace exactly one occurrence of old_text with new_text in an existing UTF-8 file inside the workspace. The tool fails with 'old_text not found in file' when there are zero matches and with 'old_text matched multiple times; include more surrounding context lines to make it unique' when there are several. Include enough surrounding context to make old_text unique. The edit may require native user confirmation. Prefer edit_file over write_file for targeted changes to existing files.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Relative path of the file to edit."
+        },
+        "old_text": {
+          "type": "string",
+          "description": "Exact existing text to replace. Must occur exactly once in the file and must not be empty."
+        },
+        "new_text": {
+          "type": "string",
+          "description": "Replacement text. May be empty to delete the matched fragment."
+        }
+      },
+      "required": ["file_path", "old_text", "new_text"]
+    }
+  },
+  {
+    "name": "git_diff",
+    "description": "Inspect or revert Git changes in the workspace. Without revert=true, returns git status --short and git diff (scoped to file_path when provided), each capped to its last 20 KiB with truncation flags. With revert=true, file_path is required, the user may be asked for native confirmation, and git checkout -- <file_path> discards uncommitted changes to that file. Paths are validated inside the workspace. Nonzero Git exits are returned as ok=false errors.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Optional relative file path for a scoped diff. Required when revert=true."
+        },
+        "revert": {
+          "type": "boolean",
+          "description": "When true, discard uncommitted changes to file_path with git checkout -- instead of showing a diff."
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "get_outline",
+    "description": "Return a fast structural outline of a text source file without reading it in full. Extracts type declarations, functions, and methods for Rust, C/C++, Python, and JS/TS, including class, struct, enum, union, namespace, trait, impl, fn, def, function, inline, template declarations, and top-level function signatures. Returns outline entries {line, signature} with 1-based line numbers, up to 200 entries; truncated is true when more entries exist. Use those line numbers to read targeted ranges with read_file.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Relative path of the source file to outline."
+        }
+      },
+      "required": ["file_path"]
+    }
+  },
+  {
+    "name": "manage_file",
+    "description": "Delete or move a file or directory inside the workspace (native confirmation may be requested). action='delete' removes a file or an empty directory. action='move' requires dest_path and renames/moves source_path to dest_path, creating missing parent directories; the destination must not already exist. Both paths are validated inside the workspace, with path traversal and symlinks rejected.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["delete", "move"],
+          "description": "The filesystem operation to perform: 'delete' or 'move'."
+        },
+        "source_path": {
+          "type": "string",
+          "description": "Relative path of the file or directory to delete or move."
+        },
+        "dest_path": {
+          "type": "string",
+          "description": "Relative destination path for action='move'. Required for moves and must not exist yet."
+        }
+      },
+      "required": ["action", "source_path"]
     }
   }
 ]
