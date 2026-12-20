@@ -27,4 +27,5 @@ rustc-ice-*.txt
 /webview_data/
 /config.json
 /target/
+/dist/
 *.log

@@ -63,6 +63,44 @@ node --test tests/bridge.test.mjs
 
 The release binary is written to `target/release/aistudio-local-agent.exe` on Windows or `target/release/aistudio-local-agent` on macOS/Linux.
 
+### Build scripts
+
+Local build helpers are included in the repository root:
+
+| Script | Platform | Purpose |
+| --- | --- | --- |
+| [`build.ps1`](build.ps1) | Windows (PowerShell 5.1+ / PowerShell 7), also usable on Unix with `pwsh` | Builds, optionally runs Rust checks, and copies the executable to `dist/`. |
+| [`build.bat`](build.bat) | Windows cmd / double-click | Prefers `pwsh`, falls back to Windows PowerShell, and forwards all options to `build.ps1`. |
+| [`build.sh`](build.sh) | Linux / macOS | Bash equivalent of `build.ps1`. |
+
+```powershell
+# Windows PowerShell
+.\build.ps1                  # Release build
+.\build.ps1 -All             # fmt check + Clippy + Rust tests + Release build
+.\build.ps1 -Configuration Debug -Tests
+.\build.ps1 -Clean -Run
+
+# cmd / double-click
+build.bat
+build.bat -All
+```
+
+```bash
+# Linux / macOS
+chmod +x build.sh
+./build.sh                   # Release build
+./build.sh --all             # fmt check + Clippy + Rust tests + Release build
+./build.sh --debug --tests
+./build.sh --run
+```
+
+- **Release artifact:** `dist/aistudio-local-agent.exe` on Windows or `dist/aistudio-local-agent` on Unix.
+- **Debug artifact:** `dist/debug/aistudio-local-agent.exe` or `dist/debug/aistudio-local-agent` (debug builds never overwrite the release artifact).
+- `-All` / `--all` runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, then the selected build. The bridge JavaScript tests are separate (`node --test tests/bridge.test.mjs`) and are run by CI.
+- `-Run` / `--run` starts the copied executable after a successful build.
+- The scripts do not install Rust, system libraries, or WebView2; see **Requirements** above. `dist/` is ignored by Git.
+- If PowerShell refuses to run `.ps1` files under the default execution policy, use `build.bat` or run `powershell -ExecutionPolicy Bypass -File .\build.ps1`.
+
 ### Project layout
 
 | File | Purpose |
@@ -75,6 +113,8 @@ The release binary is written to `target/release/aistudio-local-agent.exe` on Wi
 | `src/bridge.js` | AI Studio DOM bridge: batching, setup auto-injection, re-apply UI, turn completion. |
 | `tests/bridge.test.mjs` | Dependency-free Node DOM harness for the bridge. |
 | `function_declarations.json` / `system_instructions.txt` | Defaults compiled into the app via `config.rs`. |
+| `build.ps1`, `build.bat`, `build.sh` | Local build scripts that place final executables in `dist/`. |
+| `.github/workflows/ci.yml` | Cross-platform CI (fmt, Clippy, Rust tests, bridge JavaScript tests). |
 
 ## Usage
 
