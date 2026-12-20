@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Studio Local Agent — Launcher</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e13;
+      --bg-glow: #121a2a;
+      --panel: #121720;
+      --panel-raised: #171e29;
+      --panel-hover: #1c2533;
+      --line: #263142;
+      --line-soft: #1c2533;
+      --text: #e6edf5;
+      --muted: #8f9db0;
+      --faint: #657286;
+      --accent: #7ea6ff;
+      --accent-strong: #a9c4ff;
+      --accent-ink: #0a1222;
+      --good: #6ee7a8;
+      --warn: #f3c76b;
+      --bad: #ff8f8f;
+      --radius: 16px;
+      --mono: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      --sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    body {
+      background:
+        radial-gradient(1000px 520px at 12% -10%, rgba(80, 120, 220, 0.22), transparent 62%),
+        radial-gradient(700px 400px at 100% 0%, rgba(90, 62, 200, 0.14), transparent 65%),
+        var(--bg);
+    }
+
+    button, input, textarea { font: inherit; }
+    button { color: inherit; }
+
+    .app {
+      width: 100%;
+      max-width: 1440px;
+      min-height: 100vh;
+      margin: 0 auto;
+      padding: 26px 32px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
+
+    .brand-mark {
+      width: 42px;
+      height: 42px;
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      border-radius: 13px;
+      background: linear-gradient(145deg, #9cbcff 0%, #678bf0 52%, #6d55d8 100%);
+      color: #08101f;
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.04em;
+      box-shadow: 0 8px 26px rgba(82, 118, 224, 0.28);
+    }
+
+    .brand h1 { margin: 0; font-size: 20px; line-height: 1.15; letter-spacing: -0.02em; font-weight: 650; }
+    .brand p { margin: 3px 0 0; color: var(--muted); font-size: 12.5px; }
+
+    .top-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 11px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: rgba(18, 23, 32, 0.78);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); box-shadow: 0 0 10px rgba(110, 231, 168, 0.55); }
+
+    .content {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(320px, 390px) minmax(0, 1fr);
+      gap: 20px;
+      align-items: stretch;
+    }
+
+    .column { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+
+    .card {
+      background: linear-gradient(180deg, rgba(23, 30, 41, 0.94), rgba(18, 23, 32, 0.94));
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.22);
+    }
+
+    .card-pad { padding: 20px; }
+
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 13px;
+    }
+
+    .eyebrow {
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      font-size: 10.5px;
+      font-weight: 700;
+      margin-bottom: 5px;
+    }
+
+    h2 { margin: 0; font-size: 15.5px; line-height: 1.25; letter-spacing: -0.01em; font-weight: 650; }
+    .hint { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; }
+
+    .workspace-box {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 11px 12px;
+      border: 1px solid var(--line-soft);
+      border-radius: 12px;
+      background: rgba(9, 13, 20, 0.55);
+      min-height: 56px;
+    }
+
+    .folder-glyph {
+      width: 30px; height: 30px; flex: 0 0 auto;
+      display: grid; place-items: center;
+      border-radius: 9px;
+      background: rgba(126, 166, 255, 0.12);
+      color: var(--accent-strong);
+      font-size: 15px;
+    }
+
+    .workspace-path {
+      min-width: 0;
+      flex: 1;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .workspace-path.empty { color: var(--faint); font-family: var(--sans); font-size: 12.5px; }
+
+    .row { display: flex; align-items: center; gap: 10px; }
+    .row.wrap { flex-wrap: wrap; }
+    .spacer { flex: 1; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 36px;
+      padding: 8px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--panel-raised);
+      color: var(--text);
+      font-size: 12.8px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, transform 120ms ease, opacity 120ms ease;
+      user-select: none;
+    }
+
+    .btn:hover { background: var(--panel-hover); border-color: #35435a; }
+    .btn:active { transform: translateY(1px); }
+    .btn:focus-visible, .recent-open:focus-visible, .recent-remove:focus-visible, .tab-button:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+    .btn.primary {
+      background: linear-gradient(180deg, #a8c4ff, #7ea6ff);
+      border-color: #a6c2ff;
+      color: var(--accent-ink);
+      box-shadow: 0 10px 26px rgba(82, 118, 224, 0.22);
+    }
+    .btn.primary:hover { background: linear-gradient(180deg, #bdcfff, #91b3ff); border-color: #bdcfff; }
+    .btn.small { min-height: 30px; padding: 5px 10px; border-radius: 8px; font-size: 11.8px; }
+    .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+    .btn.ghost:hover { background: rgba(255, 255, 255, 0.045); color: var(--text); border-color: var(--line-soft); }
+    .btn.danger-text { color: var(--bad); }
+
+    .recent-block { margin-top: 15px; }
+    .recent-title { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 11.5px; margin-bottom: 7px; }
+    .recent-list { display: flex; flex-direction: column; gap: 5px; max-height: 208px; overflow: auto; padding-right: 2px; }
+    .recent-empty { color: var(--faint); font-size: 12px; padding: 9px 2px; }
+
+    .recent-item {
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: rgba(9, 13, 20, 0.32);
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .recent-item:hover { background: rgba(28, 37, 51, 0.88); border-color: var(--line-soft); }
+    .recent-item.selected { border-color: rgba(126, 166, 255, 0.34); background: rgba(126, 166, 255, 0.08); }
+
+    .recent-open {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      text-align: left;
+      padding: 8px 9px;
+      background: transparent;
+      border: 0;
+      border-radius: 9px;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .recent-open .recent-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11.5px; }
+    .recent-open .chevron { color: var(--faint); flex: 0 0 auto; font-size: 11px; }
+    .recent-remove {
+      flex: 0 0 auto;
+      width: 30px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--faint);
+      cursor: pointer;
+      font-size: 16px;
+      line-height: 1;
+    }
+    .recent-remove:hover { background: rgba(255, 143, 143, 0.1); color: var(--bad); }
+
+    .setting-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 11px 0;
+      border-top: 1px solid var(--line-soft);
+    }
+    .setting-row:first-of-type { border-top: 0; padding-top: 2px; }
+    .setting-row:last-of-type { padding-bottom: 0; }
+    .setting-copy strong { display: block; font-size: 12.8px; font-weight: 600; }
+    .setting-copy span { display: block; margin-top: 3px; color: var(--muted); font-size: 11.8px; line-height: 1.4; }
+
+    .switch { position: relative; flex: 0 0 auto; width: 40px; height: 23px; margin-top: 1px; display: inline-block; }
+    .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; z-index: 2; }
+    .switch-track {
+      position: absolute; inset: 0; border-radius: 999px;
+      background: #293345;
+      border: 1px solid #36445b;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    .switch-track::after {
+      content: ""; position: absolute; width: 17px; height: 17px; top: 2px; left: 2px;
+      border-radius: 50%; background: #aeb9ca; transition: transform 140ms ease, background 140ms ease;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+    .switch input:checked + .switch-track { background: rgba(126, 166, 255, 0.85); border-color: #9fbcff; }
+    .switch input:checked + .switch-track::after { transform: translateX(17px); background: #0b1220; }
+    .switch input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .card.editor {
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .editor-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 18px 20px 0;
+    }
+    .tabs { display: inline-flex; padding: 3px; border-radius: 10px; border: 1px solid var(--line-soft); background: rgba(9, 13, 20, 0.5); }
+    .tab-button {
+      padding: 7px 12px; border: 0; border-radius: 8px; background: transparent; color: var(--muted);
+      font-size: 12px; font-weight: 600; cursor: pointer; transition: background 120ms ease, color 120ms ease;
+    }
+    .tab-button:hover { color: var(--text); }
+    .tab-button.active { background: #233149; color: #eef4ff; box-shadow: inset 0 0 0 1px rgba(160, 190, 255, 0.14); }
+    .tab-button .badge { display: inline-block; margin-left: 6px; color: var(--accent); font-family: var(--mono); font-size: 10.5px; opacity: 0.85; }
+
+    .editor-body { padding: 15px 20px 0; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    .tab-pane { display: none; flex-direction: column; flex: 1; min-height: 0; gap: 10px; }
+    .tab-pane.active { display: flex; }
+    .pane-hint { color: var(--muted); font-size: 12px; margin: 0; }
+    .editor-textarea {
+      flex: 1;
+      width: 100%;
+      min-height: 310px;
+      resize: vertical;
+      padding: 14px 15px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: #0b1018;
+      color: #dce7f7;
+      font-family: var(--mono);
+      font-size: 12.1px;
+      line-height: 1.58;
+      tab-size: 2;
+      white-space: pre;
+      overflow: auto;
+    }
+    .editor-textarea::placeholder { color: var(--faint); }
+    .pane-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .json-status { color: var(--good); font-size: 11.8px; min-height: 18px; }
+    .json-status.invalid { color: var(--bad); }
+
+    .editor-foot {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 11px;
+      padding: 15px 20px 18px;
+      margin-top: 14px;
+      border-top: 1px solid var(--line-soft);
+    }
+    .launch-btn { min-height: 42px; padding: 9px 19px; border-radius: 12px; font-size: 13.4px; }
+    .foot-note { color: var(--faint); font-size: 11.5px; }
+
+    .status-bar {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-height: 22px;
+      padding: 0 2px;
+      color: var(--muted);
+      font-size: 12.3px;
+    }
+    .status-bar .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); flex: 0 0 auto; }
+    .status-bar.success { color: var(--good); }
+    .status-bar.success .status-dot { background: var(--good); }
+    .status-bar.error { color: var(--bad); }
+    .status-bar.error .status-dot { background: var(--bad); }
+    .status-bar.info { color: var(--muted); }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      color: var(--faint);
+      font-size: 11.5px;
+      padding: 0 2px 2px;
+    }
+    .footer-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; }
+
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #273245; border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }
+    ::-webkit-scrollbar-thumb:hover { background: #3a4a64; background-clip: content-box; }
+
+    @media (max-width: 1050px) {
+      .app { padding: 20px; }
+      .content { grid-template-columns: minmax(0, 1fr); }
+      .column { min-width: 0; }
+      .editor-textarea { min-height: 260px; }
+      .recent-list { max-height: 150px; }
+    }
+
+    @media (max-width: 640px) {
+      .app { padding: 15px; gap: 14px; }
+      .topbar { align-items: flex-start; }
+      .top-badge { display: none; }
+      .card-pad { padding: 16px; }
+      .editor-head { padding: 15px 16px 0; flex-wrap: wrap; }
+      .editor-body { padding: 13px 16px 0; }
+      .editor-foot { padding: 13px 16px 16px; }
+      .footer { align-items: flex-start; flex-direction: column; gap: 4px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">AI</div>
+        <div>
+          <h1>AI Studio Local Agent</h1>
+          <p>Choose a workspace, tune the agent, then launch Google AI Studio.</p>
+        </div>
+      </div>
+      <div class="top-badge"><span class="dot"></span><span>Local tools enabled</span></div>
+    </header>
+
+    <main class="content">
+      <div class="column">
+        <section class="card card-pad" aria-labelledby="workspace-heading">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">Workspace</div>
+              <h2 id="workspace-heading">Project folder</h2>
+            </div>
+            <button class="btn small" id="pick-folder" type="button">Choose Folder…</button>
+          </div>
+
+          <div class="workspace-box">
+            <div class="folder-glyph" aria-hidden="true">▸</div>
+            <div class="workspace-path empty" id="selected-workspace">No folder selected yet.</div>
+          </div>
+
+          <div class="recent-block">
+            <div class="recent-title"><span>Recent projects</span><span id="recent-count"></span></div>
+            <div class="recent-list" id="recent-list"></div>
+          </div>
+        </section>
+
+        <section class="card card-pad" aria-labelledby="behavior-heading">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">Guardrails &amp; notifications</div>
+              <h2 id="behavior-heading">Agent behavior</h2>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <strong>Confirm destructive actions</strong>
+              <span>Ask with a native dialog before writes, edits, moves, deletes, reverts, and shell commands.</span>
+            </div>
+            <label class="switch" title="Confirm destructive actions">
+              <input type="checkbox" id="confirm-destructive" aria-label="Confirm destructive actions">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <strong>Notify when the agent finishes</strong>
+              <span>Flash the taskbar or dock after a tool-using turn completes while the window is in the background.</span>
+            </div>
+            <label class="switch" title="Notify when the agent finishes">
+              <input type="checkbox" id="notify-on-complete" aria-label="Notify when the agent finishes">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <strong>Auto-inject setup into new chats</strong>
+              <span>Fill System instructions and Function declarations automatically when a new empty chat opens.</span>
+            </div>
+            <label class="switch" title="Auto-inject setup into new chats">
+              <input type="checkbox" id="auto-inject-setup" aria-label="Auto-inject setup into new chats">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <div class="column">
+        <section class="card editor" aria-labelledby="editor-heading">
+          <div class="editor-head">
+            <div>
+              <div class="eyebrow">Agent configuration</div>
+              <h2 id="editor-heading">Instructions &amp; tools</h2>
+            </div>
+            <div class="tabs" role="tablist" aria-label="Agent configuration editors">
+              <button class="tab-button active" id="tab-system" type="button" role="tab" aria-selected="true" aria-controls="pane-system" data-tab="system">
+                System Instructions
+              </button>
+              <button class="tab-button" id="tab-functions" type="button" role="tab" aria-selected="false" aria-controls="pane-functions" data-tab="functions">
+                Function Declarations <span class="badge">JSON</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="editor-body">
+            <div class="tab-pane active" id="pane-system" role="tabpanel" aria-labelledby="tab-system">
+              <p class="pane-hint">Injected into the System instructions field of new AI Studio chats. Describe workflow, tools, and safety rules here.</p>
+              <textarea class="editor-textarea" id="system-instructions" spellcheck="false" autocomplete="off" placeholder="You are an autonomous coding agent…"></textarea>
+              <div class="pane-footer">
+                <span class="foot-note">Plain text · applied automatically or with the re-apply button.</span>
+                <button class="btn small ghost" id="reset-system" type="button">Reset to Defaults</button>
+              </div>
+            </div>
+
+            <div class="tab-pane" id="pane-functions" role="tabpanel" aria-labelledby="tab-functions">
+              <p class="pane-hint">A JSON array of function declarations. It is validated before saving and pasted into AI Studio's Function declarations editor.</p>
+              <textarea class="editor-textarea" id="function-declarations" spellcheck="false" autocomplete="off" placeholder='[ { "name": "list_dir", ... } ]'></textarea>
+              <div class="pane-footer">
+                <span class="json-status" id="json-status" aria-live="polite"></span>
+                <button class="btn small ghost" id="reset-functions" type="button">Reset to Defaults</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="editor-foot">
+            <button class="btn" id="save-config" type="button">Save Settings</button>
+            <button class="btn ghost" id="reset-all" type="button">Reset Everything</button>
+            <span class="spacer"></span>
+            <button class="btn primary launch-btn" id="launch-button" type="button" disabled>Launch AI Studio →</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <div class="status-bar info" id="status-bar" role="status" aria-live="polite">
+      <span class="status-dot"></span>
+      <span id="status-text">Loading settings…</span>
+    </div>
+
+    <footer class="footer">
+      <span class="footer-path" id="config-path"></span>
+      <span id="app-version"></span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const TOKEN = '__LAUNCHER_TOKEN__';
+      const state = {
+        initialized: false,
+        dirty: false,
+        launching: false,
+        selectedWorkspace: null,
+        config: null,
+        defaults: null,
+      };
+
+      function byId(id) { return document.getElementById(id); }
+
+      function send(message) {
+        try {
+          if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
+            setStatus('IPC bridge is not available in this WebView.', 'error');
+            return false;
+          }
+          window.ipc.postMessage(JSON.stringify(Object.assign({ token: TOKEN }, message)));
+          return true;
+        } catch (error) {
+          setStatus('Could not talk to the local app: ' + (error && error.message ? error.message : error), 'error');
+          return false;
+        }
+      }
+
+      function setStatus(message, kind) {
+        const bar = byId('status-bar');
+        bar.className = 'status-bar ' + (kind || 'info');
+        byId('status-text').textContent = message;
+      }
+
+      function normalize(value) { return String(value == null ? '' : value); }
+
+      function validateDeclarations() {
+        const raw = byId('function-declarations').value;
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) {
+            return { ok: false, error: 'Function Declarations must be a top-level JSON array.', count: 0 };
+          }
+          const names = new Set();
+          for (let index = 0; index < parsed.length; index += 1) {
+            const declaration = parsed[index];
+            if (!declaration || typeof declaration !== 'object' || Array.isArray(declaration)) {
+              return { ok: false, error: 'Declaration #' + (index + 1) + ' must be a JSON object.', count: 0 };
+            }
+            const name = typeof declaration.name === 'string' ? declaration.name.trim() : '';
+            if (!name) {
+              return { ok: false, error: 'Declaration #' + (index + 1) + ' needs a non-empty "name".', count: 0 };
+            }
+            if (names.has(name)) {
+              return { ok: false, error: 'Duplicate function name "' + name + '" in declarations.', count: 0 };
+            }
+            names.add(name);
+          }
+          return { ok: true, error: '', count: parsed.length };
+        } catch (error) {
+          return { ok: false, error: 'Invalid JSON: ' + (error && error.message ? error.message : error), count: 0 };
+        }
+      }
+
+      function updateJsonStatus() {
+        const result = validateDeclarations();
+        const element = byId('json-status');
+        if (result.ok) {
+          element.className = 'json-status';
+          element.textContent = 'Valid JSON · ' + result.count + ' declaration' + (result.count === 1 ? '' : 's');
+        } else {
+          element.className = 'json-status invalid';
+          element.textContent = result.error;
+        }
+        return result;
+      }
+
+      function updateDirty(dirty) {
+        state.dirty = Boolean(dirty);
+        if (state.initialized && state.dirty) {
+          setStatus('Unsaved changes. Save settings or launch AI Studio to apply them.', 'info');
+        }
+      }
+
+      function applyDefaultsToForm() {
+        const defaults = state.defaults || {};
+        byId('confirm-destructive').checked = defaults.confirm_destructive !== false;
+        byId('notify-on-complete').checked = defaults.notify_on_complete !== false;
+        byId('auto-inject-setup').checked = defaults.auto_inject_setup !== false;
+        byId('system-instructions').value = normalize(defaults.system_instructions);
+        byId('function-declarations').value = normalize(defaults.function_declarations_json);
+        updateJsonStatus();
+        updateDirty(true);
+      }
+
+      function applyConfigToForm(config) {
+        const source = config || {};
+        byId('confirm-destructive').checked = source.confirm_destructive !== false;
+        byId('notify-on-complete').checked = source.notify_on_complete !== false;
+        byId('auto-inject-setup').checked = source.auto_inject_setup !== false;
+        byId('system-instructions').value = normalize(source.system_instructions);
+        byId('function-declarations').value = normalize(source.function_declarations_json);
+        updateJsonStatus();
+        state.dirty = false;
+      }
+
+      function updateLaunchButton() {
+        const button = byId('launch-button');
+        button.disabled = state.launching || !state.selectedWorkspace;
+        button.title = state.selectedWorkspace ? '' : 'Choose a project folder first';
+      }
+
+      function renderWorkspace() {
+        const element = byId('selected-workspace');
+        if (state.selectedWorkspace) {
+          element.textContent = state.selectedWorkspace;
+          element.classList.remove('empty');
+          element.title = state.selectedWorkspace;
+        } else {
+          element.textContent = 'No folder selected yet. Choose a folder or pick a recent project.';
+          element.classList.add('empty');
+          element.removeAttribute('title');
+        }
+        updateLaunchButton();
+      }
+
+      function renderRecent() {
+        const recent = (state.config && Array.isArray(state.config.recent_workspaces))
+          ? state.config.recent_workspaces
+          : [];
+        const list = byId('recent-list');
+        list.replaceChildren();
+        byId('recent-count').textContent = recent.length ? recent.length + ' / 10' : '';
+
+        if (recent.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'recent-empty';
+          empty.textContent = 'No recent projects yet.';
+          list.appendChild(empty);
+          return;
+        }
+
+        for (const path of recent) {
+          const row = document.createElement('div');
+          row.className = 'recent-item' + (path === state.selectedWorkspace ? ' selected' : '');
+
+          const openButton = document.createElement('button');
+          openButton.type = 'button';
+          openButton.className = 'recent-open';
+          openButton.title = path;
+
+          const chevron = document.createElement('span');
+          chevron.className = 'chevron';
+          chevron.setAttribute('aria-hidden', 'true');
+          chevron.textContent = '▸';
+
+          const label = document.createElement('span');
+          label.className = 'recent-path';
+          label.textContent = path;
+
+          openButton.appendChild(chevron);
+          openButton.appendChild(label);
+          openButton.addEventListener('click', () => {
+            setStatus('Opening ' + path + '…', 'info');
+            send({ type: 'launcher_select_workspace', path });
+          });
+
+          const removeButton = document.createElement('button');
+          removeButton.type = 'button';
+          removeButton.className = 'recent-remove';
+          removeButton.title = 'Remove from recent projects';
+          removeButton.setAttribute('aria-label', 'Remove ' + path + ' from recent projects');
+          removeButton.textContent = '×';
+          removeButton.addEventListener('click', (event) => {
+            event.stopPropagation();
+            setStatus('Removing recent project…', 'info');
+            send({ type: 'launcher_remove_recent', path });
+          });
+
+          row.appendChild(openButton);
+          row.appendChild(removeButton);
+          list.appendChild(row);
+        }
+      }
+
+      function switchTab(tab) {
+        const isSystem = tab === 'system';
+        for (const button of document.querySelectorAll('.tab-button')) {
+          const active = button.dataset.tab === tab;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+        byId('pane-system').classList.toggle('active', isSystem);
+        byId('pane-functions').classList.toggle('active', !isSystem);
+        if (!isSystem) updateJsonStatus();
+      }
+
+      function currentUpdate() {
+        return {
+          confirm_destructive: byId('confirm-destructive').checked,
+          notify_on_complete: byId('notify-on-complete').checked,
+          auto_inject_setup: byId('auto-inject-setup').checked,
+          system_instructions: byId('system-instructions').value,
+          function_declarations_json: byId('function-declarations').value,
+        };
+      }
+
+      function failValidation(result) {
+        updateJsonStatus();
+        switchTab('functions');
+        setStatus(result.error, 'error');
+        byId('function-declarations').focus();
+      }
+
+      function saveSettings() {
+        if (state.launching) return;
+        const validation = validateDeclarations();
+        if (!validation.ok) { failValidation(validation); return; }
+        setStatus('Saving settings…', 'info');
+        send(Object.assign({ type: 'launcher_save_config' }, currentUpdate()));
+      }
+
+      function launch() {
+        if (state.launching) return;
+        if (!state.selectedWorkspace) {
+          setStatus('Choose a project folder before launching.', 'error');
+          return;
+        }
+        const validation = validateDeclarations();
+        if (!validation.ok) { failValidation(validation); return; }
+        state.launching = true;
+        updateLaunchButton();
+        byId('save-config').disabled = true;
+        setStatus('Launching AI Studio…', 'info');
+        send(Object.assign({ type: 'launcher_launch' }, currentUpdate()));
+      }
+
+      function bindEvents() {
+        byId('pick-folder').addEventListener('click', () => {
+          setStatus('Choose a project folder in the native dialog…', 'info');
+          send({ type: 'launcher_pick_folder' });
+        });
+
+        for (const id of ['confirm-destructive', 'notify-on-complete', 'auto-inject-setup']) {
+          byId(id).addEventListener('change', () => updateDirty(true));
+        }
+
+        byId('system-instructions').addEventListener('input', () => updateDirty(true));
+        byId('function-declarations').addEventListener('input', () => {
+          updateJsonStatus();
+          updateDirty(true);
+        });
+
+        byId('reset-system').addEventListener('click', () => {
+          const defaults = state.defaults || {};
+          byId('system-instructions').value = normalize(defaults.system_instructions);
+          switchTab('system');
+          updateDirty(true);
+          setStatus('System instructions reset to defaults in the editor. Save or launch to persist.', 'info');
+        });
+
+        byId('reset-functions').addEventListener('click', () => {
+          const defaults = state.defaults || {};
+          byId('function-declarations').value = normalize(defaults.function_declarations_json);
+          updateJsonStatus();
+          updateDirty(true);
+          setStatus('Function declarations reset to defaults in the editor. Save or launch to persist.', 'info');
+        });
+
+        byId('reset-all').addEventListener('click', () => {
+          applyDefaultsToForm();
+          switchTab('system');
+          setStatus('All editable settings reset to defaults in the editor. Save or launch to persist.', 'info');
+        });
+
+        byId('save-config').addEventListener('click', saveSettings);
+        byId('launch-button').addEventListener('click', launch);
+
+        for (const button of document.querySelectorAll('.tab-button')) {
+          button.addEventListener('click', () => switchTab(button.dataset.tab));
+        }
+
+        // Ctrl/Cmd+Enter saves the current form.
+        document.addEventListener('keydown', (event) => {
+          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+            event.preventDefault();
+            saveSettings();
+          }
+        });
+      }
+
+      window.__launcherAgent = {
+        receiveState(payload) {
+          if (!payload || typeof payload !== 'object') return;
+          state.config = (payload.config && typeof payload.config === 'object') ? payload.config : {};
+          state.defaults = (payload.defaults && typeof payload.defaults === 'object') ? payload.defaults : {};
+          state.selectedWorkspace = typeof payload.selected_workspace === 'string' ? payload.selected_workspace : null;
+
+          if (!state.initialized) {
+            applyConfigToForm(state.config);
+            state.initialized = true;
+            setStatus(
+              state.selectedWorkspace
+                ? 'Ready. Choose settings and launch AI Studio.'
+                : 'Choose a project folder to get started.',
+              'info'
+            );
+          }
+
+          byId('config-path').textContent = payload.config_path ? 'Config: ' + payload.config_path : '';
+          byId('app-version').textContent = payload.app_version ? 'v' + payload.app_version : '';
+          renderWorkspace();
+          renderRecent();
+          updateLaunchButton();
+        },
+
+        showResult(payload) {
+          if (!payload || typeof payload !== 'object') return;
+          const ok = payload.ok === true;
+          setStatus(normalize(payload.message) || (ok ? 'Done.' : 'Request failed.'), ok ? 'success' : 'error');
+          if (payload.action === 'save' && ok) {
+            state.dirty = false;
+          }
+          if (payload.action === 'remove' && ok) {
+            // The following receiveState refreshes the list.
+          }
+          if (payload.action === 'launch') {
+            state.launching = false;
+            byId('save-config').disabled = false;
+            updateLaunchButton();
+          }
+        },
+      };
+
+      function initialize() {
+        bindEvents();
+        renderRecent();
+        updateJsonStatus();
+        setStatus('Loading settings…', 'info');
+        send({ type: 'launcher_get_state' });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initialize, { once: true });
+      } else {
+        initialize();
+      }
+    })();
+  </script>
+</body>
+</html>

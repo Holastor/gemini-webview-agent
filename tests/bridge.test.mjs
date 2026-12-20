@@ -16,6 +16,15 @@ const TITLE_SELECTOR = '.title-text';
 const ARGUMENTS_SELECTOR = 'pre code';
 const RESPONSE_INPUT_SELECTOR = 'ms-input-field.function-response-input input';
 const SUBMIT_BUTTON_SELECTOR = 'form.input-form button[type="submit"]';
+const GENERATING_SELECTORS = new Set([
+  'button[aria-label="Stop"]',
+  'button[aria-label*="stop generating" i]',
+  'button[aria-label*="stop response" i]',
+  'button[aria-label*="stop run" i]',
+  'ms-run-button button[aria-label*="stop" i]',
+  'button.stoppable-spinner',
+  '.stoppable-spinner',
+]);
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
@@ -113,6 +122,11 @@ class FakeDocument {
   constructor() {
     this.cards = [];
     this.buttons = [];
+    this.generating = false;
+    this.generatingMarker = {
+      isConnected: true,
+      getClientRects: () => [{ width: 12, height: 12 }],
+    };
   }
 
   querySelectorAll(selector) {
@@ -120,6 +134,12 @@ class FakeDocument {
       return this.cards.filter((card) => card.isConnected);
     }
     if (selector === SUBMIT_BUTTON_SELECTOR) {
+      return this.buttons;
+    }
+    if (GENERATING_SELECTORS.has(selector)) {
+      return this.generating ? [this.generatingMarker] : [];
+    }
+    if (selector === 'button') {
       return this.buttons;
     }
     return [];
@@ -169,16 +189,26 @@ function createHarness(options = {}) {
       intervals.push({ callback, milliseconds });
       return intervals.length;
     },
-    setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
+    setTimeout: (callback, milliseconds) => {
+      const handle = setTimeout(callback, milliseconds);
+      // Watchers in the bridge may legitimately wait for UI that a fake DOM
+      // never renders. Unref harness timers so they cannot keep Node alive.
+      if (handle && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
     clearTimeout,
     Event: FakeEvent,
   });
 
   vm.runInContext(bridgeSource, context, { filename: 'bridge.js' });
+  // The bridge requests its setup configuration immediately. Most tests are
+  // interested in tool batches, so move that startup request aside.
+  const startupMessages = messages.splice(0);
 
   return {
     document,
     messages,
+    startupMessages,
     logs,
     warnings,
     intervals,
@@ -473,4 +503,514 @@ test('a transiently disabled Send button is retried without re-posting the batch
   assert.equal(send.clicks, 1);
   assert.equal(harness.messages.length, 1, 'the batch must not be sent to Rust a second time');
   assert.deepEqual(JSON.parse(replacement.input.value), { ok: true, marker: 'retried' });
+});
+
+test('turn_completed is posted after the post-tool generation finishes', async () => {
+  const harness = createHarness();
+  harness.addCard({ name: 'list_dir', args: { path: 'src' } });
+  const send = harness.addButton();
+
+  harness.poll();
+  assert.equal(harness.messages.length, 1);
+
+  // Generation starts as soon as the function responses are submitted.
+  harness.document.generating = true;
+  harness.deliver(makeResults(harness.messages, 0));
+  await waitFor(() => send.clicks === 1);
+
+  // Let the completion watcher observe the busy state before it goes idle.
+  await sleep(500);
+  assert.equal(
+    harness.messages.some((message) => message.type === 'turn_completed'),
+    false,
+    'turn_completed must not fire while the model is still generating'
+  );
+
+  harness.document.generating = false;
+  await waitFor(
+    () => harness.messages.some((message) => message.type === 'turn_completed'),
+    4000
+  );
+  const completions = harness.messages.filter((message) => message.type === 'turn_completed');
+  assert.equal(completions.length, 1);
+  assert.equal(
+    harness.messages.filter((message) => message.type === 'tool_batch').length,
+    1,
+    'turn completion must not re-post the tool batch'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Setup auto-injection harness
+// ---------------------------------------------------------------------------
+
+class FakeUiElement {
+  constructor(tagName, options = {}) {
+    this.tagName = String(tagName).toUpperCase();
+    this.attrs = { ...(options.attrs || {}) };
+    this.textContent = options.text || '';
+    this.children = [];
+    this.listeners = {};
+    this.events = [];
+    this.disabled = Boolean(options.disabled);
+    this.hidden = false;
+    this.readOnly = false;
+    this.visible = options.visible !== false;
+    this.isConnected = options.connected !== false;
+    this.focusCount = 0;
+    this.clicks = 0;
+    this.id = options.id || '';
+    this.title = options.title || '';
+    this.type = options.type || '';
+    this.style = {};
+    this.childQuery = options.childQuery || (() => []);
+  }
+
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  }
+
+  setAttribute(name, value) {
+    this.attrs[name] = String(value);
+  }
+
+  removeAttribute(name) {
+    delete this.attrs[name];
+  }
+
+  getClientRects() {
+    return this.visible ? [{ width: 40, height: 20 }] : [];
+  }
+
+  focus() {
+    this.focusCount += 1;
+  }
+
+  dispatchEvent(event) {
+    this.events.push(event.type);
+    return true;
+  }
+
+  addEventListener(type, handler) {
+    (this.listeners[type] ||= []).push(handler);
+  }
+
+  click() {
+    if (this.disabled) return;
+    this.clicks += 1;
+    const event = {
+      preventDefault() {},
+      stopPropagation() {},
+      stopImmediatePropagation() {},
+      target: this,
+      currentTarget: this,
+    };
+    for (const handler of this.listeners.click || []) handler(event);
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+
+  querySelectorAll(selector) {
+    return this.childQuery(selector) || [];
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  closest() {
+    return null;
+  }
+
+  matches() {
+    return false;
+  }
+
+  remove() {
+    this.isConnected = false;
+  }
+}
+
+class FakeTextArea extends FakeUiElement {
+  constructor(options = {}) {
+    super('textarea', options);
+    this._value = options.value || '';
+  }
+
+  get value() {
+    return this._value;
+  }
+
+  set value(nextValue) {
+    this._value = String(nextValue);
+  }
+}
+
+function createAutoInjectHarness(options = {}) {
+  const messages = [];
+  const logs = [];
+  const warnings = [];
+  const intervals = [];
+  let uuidSequence = 0;
+  let savedDeclarations = null;
+  let systemDialogOpen = false;
+
+  const locationObject = {
+    protocol: 'https:',
+    hostname: 'aistudio.google.com',
+    origin: 'https://aistudio.google.com',
+    pathname: options.pathname || '/app/prompts/new_chat',
+  };
+
+  const prompt = new FakeTextArea({
+    value: options.promptValue || '',
+    attrs: { 'aria-label': 'Enter a prompt' },
+  });
+  const systemTextarea = new FakeTextArea({
+    attrs: {
+      'aria-label': 'System instructions',
+      placeholder: 'Optional tone and style instructions',
+    },
+  });
+  const systemCloseButton = new FakeUiElement('button', {
+    attrs: { 'aria-label': 'Close panel' },
+    text: 'close',
+  });
+  const systemDialog = new FakeUiElement('mat-dialog-container', {
+    visible: false,
+    connected: false,
+    childQuery: (selector) => {
+      if (selector === 'button' || /close|cancel/i.test(selector)) return [systemCloseButton];
+      if (selector === 'textarea') return [systemTextarea];
+      return [];
+    },
+  });
+  const systemCard = new FakeUiElement('button', {
+    attrs: { 'aria-label': 'System instructions' },
+    text: 'System instructionsOptional tone and style instructions for the model',
+  });
+  if (options.systemInDialog) {
+    systemTextarea.visible = false;
+    systemCard.addEventListener('click', () => {
+      systemDialogOpen = true;
+      systemDialog.visible = true;
+      systemDialog.isConnected = true;
+      systemTextarea.visible = true;
+    });
+    systemCloseButton.addEventListener('click', () => {
+      systemDialogOpen = false;
+      systemDialog.visible = false;
+      systemDialog.isConnected = false;
+      systemTextarea.visible = false;
+    });
+    systemTextarea.closest = (selector) => (/dialog/i.test(selector) ? systemDialog : null);
+  }
+  const functionToggle = new FakeUiElement('button', {
+    attrs: { role: 'switch', 'aria-checked': 'false' },
+  });
+  const editButton = new FakeUiElement('button', {
+    attrs: { 'aria-label': 'Edit function declarations' },
+    disabled: true,
+  });
+  const functionContainer = new FakeUiElement('div', {
+    attrs: { 'data-test-id': 'functionCallingTooltip' },
+    childQuery: (selector) => {
+      if (selector === 'button[role="switch"]') return [functionToggle];
+      if (selector === 'button.edit-function-declarations-button') return [editButton];
+      return [];
+    },
+  });
+  const dialogTextarea = new FakeTextArea({});
+  const visualTab = new FakeUiElement('button', {
+    attrs: { role: 'tab', 'aria-selected': 'true' },
+    text: 'Visual Editor',
+  });
+  const codeTab = new FakeUiElement('button', {
+    attrs: { role: 'tab', 'aria-selected': 'false' },
+    text: 'Code Editor',
+  });
+  const saveButton = new FakeUiElement('button', {
+    attrs: { 'aria-label': 'Save the current function declarations' },
+    text: 'Save',
+  });
+  const cancelButton = new FakeUiElement('button', {
+    attrs: { 'aria-label': 'Cancel' },
+    text: 'Cancel',
+  });
+  const dialog = new FakeUiElement('ms-edit-function-declarations-dialog', {
+    text: 'Function declarations',
+    visible: false,
+    connected: false,
+    childQuery: (selector) => {
+      if (selector === 'button[role="tab"]') return [visualTab, codeTab];
+      if (
+        selector === 'textarea' ||
+        selector === 'ms-text-editor textarea' ||
+        selector === 'textarea[placeholder*="Tab"]'
+      ) {
+        return [dialogTextarea];
+      }
+      if (
+        selector.startsWith('button[aria-label="Save') ||
+        selector.startsWith('button[aria-label*="save')
+      ) {
+        return [saveButton];
+      }
+      if (
+        selector === 'button[aria-label="Cancel"]' ||
+        selector === 'button[aria-label="Close"]' ||
+        selector === 'button[aria-label*="cancel" i]' ||
+        selector === 'button[aria-label*="close" i]' ||
+        selector === 'button.close-button'
+      ) {
+        return [cancelButton];
+      }
+      if (selector === 'button') return [visualTab, codeTab, saveButton, cancelButton];
+      return [];
+    },
+  });
+
+  function openDialog() {
+    dialog.visible = true;
+    dialog.isConnected = true;
+    visualTab.setAttribute('aria-selected', 'true');
+    codeTab.setAttribute('aria-selected', 'false');
+  }
+
+  function closeDialog() {
+    dialog.visible = false;
+    dialog.isConnected = false;
+  }
+
+  editButton.addEventListener('click', openDialog);
+  functionToggle.addEventListener('click', () => {
+    functionToggle.setAttribute('aria-checked', 'true');
+    editButton.disabled = false;
+  });
+  visualTab.addEventListener('click', () => {
+    visualTab.setAttribute('aria-selected', 'true');
+    codeTab.setAttribute('aria-selected', 'false');
+  });
+  codeTab.addEventListener('click', () => {
+    codeTab.setAttribute('aria-selected', 'true');
+    visualTab.setAttribute('aria-selected', 'false');
+  });
+  saveButton.addEventListener('click', () => {
+    savedDeclarations = dialogTextarea.value;
+    closeDialog();
+  });
+  cancelButton.addEventListener('click', closeDialog);
+
+  const document = new FakeUiElement('document', {
+    childQuery: (selector) => {
+      if (selector === 'textarea[aria-label="Enter a prompt"]') return [prompt];
+      if (selector === 'textarea[aria-label*="system instruction" i]') {
+        if (!options.systemInDialog) return [systemTextarea];
+        return systemDialogOpen ? [systemTextarea] : [];
+      }
+      if (selector === 'button.system-instructions-card') {
+        return options.systemInDialog ? [systemCard] : [];
+      }
+      if (selector === '[data-test-id="functionCallingTooltip"]') return [functionContainer];
+      if (selector === 'ms-edit-function-declarations-dialog') {
+        return dialog.isConnected ? [dialog] : [];
+      }
+      if (selector === 'ms-chat-turn, .chat-turn-container') return options.chatTurns || [];
+      if (GENERATING_SELECTORS.has(selector)) return [];
+      return [];
+    },
+  });
+  document.title = options.title || 'Untitled prompt - Google AI Studio';
+  document.readyState = 'complete';
+  document.head = new FakeUiElement('head');
+  document.body = new FakeUiElement('body');
+  document.getElementById = (id) => {
+    for (const element of [...document.head.children, ...document.body.children]) {
+      if (element.id === id) return element;
+    }
+    return null;
+  };
+  document.createElement = (tagName) => new FakeUiElement(tagName);
+
+  const windowObject = {
+    HTMLInputElement: FakeInput,
+    HTMLTextAreaElement: FakeTextArea,
+    document,
+    location: locationObject,
+    crypto: {
+      randomUUID: () => `00000000-0000-4000-8000-${String(++uuidSequence).padStart(12, '0')}`,
+    },
+    ipc: {
+      postMessage: (text) => {
+        messages.push(JSON.parse(text));
+      },
+    },
+    getComputedStyle: () => ({ display: 'inline-block', visibility: 'visible' }),
+  };
+  windowObject.top = windowObject;
+
+  const context = vm.createContext({
+    window: windowObject,
+    location: locationObject,
+    document,
+    console: {
+      log: (...args) => logs.push(args),
+      warn: (...args) => warnings.push(args),
+    },
+    setInterval: (callback, milliseconds) => {
+      intervals.push({ callback, milliseconds });
+      return intervals.length;
+    },
+    setTimeout: (callback, milliseconds) => {
+      const handle = setTimeout(callback, milliseconds);
+      if (handle && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
+    clearTimeout,
+    Event: FakeEvent,
+  });
+
+  vm.runInContext(bridgeSource, context, { filename: 'bridge.js' });
+  const startupMessages = messages.splice(0);
+
+  return {
+    windowObject,
+    document,
+    bridge: windowObject.__aistudioAgentBridge,
+    messages,
+    startupMessages,
+    logs,
+    warnings,
+    intervals,
+    prompt,
+    systemTextarea,
+    systemCard,
+    systemDialog,
+    systemCloseButton,
+    functionToggle,
+    editButton,
+    functionContainer,
+    dialog,
+    dialogTextarea,
+    visualTab,
+    codeTab,
+    saveButton,
+    cancelButton,
+    getSavedDeclarations: () => savedDeclarations,
+  };
+}
+
+function sampleBridgeConfig(overrides = {}) {
+  return {
+    auto_inject_setup: true,
+    system_instructions: 'You are a careful local coding agent for this test.',
+    function_declarations_json: JSON.stringify(
+      [
+        {
+          name: 'list_dir',
+          description: 'List a directory.',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string' } },
+            required: ['path'],
+          },
+        },
+      ],
+      null,
+      2
+    ),
+    ...overrides,
+  };
+}
+
+test('bridge requests setup config on load and auto-injects it into a new empty chat', async () => {
+  const harness = createAutoInjectHarness();
+  assert.deepEqual(harness.startupMessages, [{ type: 'get_config' }]);
+
+  const config = sampleBridgeConfig();
+  harness.bridge.receiveConfig(config);
+
+  await waitFor(
+    () => harness.getSavedDeclarations() === config.function_declarations_json,
+    5000
+  );
+  assert.equal(harness.systemTextarea.value, config.system_instructions);
+  assert.ok(harness.systemTextarea.focusCount > 0, 'focus must be emulated');
+  assert.deepEqual(harness.systemTextarea.events, ['input', 'change']);
+
+  assert.ok(harness.functionToggle.clicks >= 1, 'Function calling toggle must be enabled');
+  assert.equal(harness.functionToggle.getAttribute('aria-checked'), 'true');
+  assert.equal(harness.editButton.disabled, false);
+  assert.equal(harness.codeTab.getAttribute('aria-selected'), 'true');
+  assert.deepEqual(harness.dialogTextarea.events, ['input', 'change']);
+  assert.equal(harness.dialogTextarea.value, config.function_declarations_json);
+  assert.equal(harness.dialog.isConnected, false, 'Save must close the dialog');
+
+  const fab = harness.document.getElementById('aistudio-agent-reapply-setup');
+  assert.ok(fab, 'floating re-apply button must be added');
+  assert.match(fab.title, /Ctrl\+Shift\+I/);
+
+  const injected = harness.messages.filter(
+    (message) => message.type === 'tool_batch' || message.type === 'turn_completed'
+  );
+  assert.deepEqual(injected, [], 'auto-injection must not trigger tool batches or notifications');
+});
+
+test('auto-injection respects auto_inject_setup=false and the floating button reapplies it manually', async () => {
+  const harness = createAutoInjectHarness();
+  const config = sampleBridgeConfig({ auto_inject_setup: false });
+  harness.bridge.receiveConfig(config);
+
+  await sleep(900);
+  assert.equal(harness.systemTextarea.value, '');
+  assert.equal(harness.getSavedDeclarations(), null);
+  assert.equal(harness.editButton.clicks, 0);
+
+  const fab = harness.document.getElementById('aistudio-agent-reapply-setup');
+  assert.ok(fab);
+  fab.click();
+
+  await waitFor(
+    () => harness.getSavedDeclarations() === config.function_declarations_json,
+    5000
+  );
+  assert.equal(harness.systemTextarea.value, config.system_instructions);
+  assert.equal(harness.functionToggle.getAttribute('aria-checked'), 'true');
+});
+
+test('auto-injection stays inactive outside a new empty chat', async () => {
+  const harness = createAutoInjectHarness({
+    pathname: '/app/prompts/existing-chat',
+    title: 'Existing prompt - Google AI Studio',
+    promptValue: '',
+    chatTurns: [{}],
+  });
+  const config = sampleBridgeConfig();
+  harness.bridge.receiveConfig(config);
+
+  await sleep(900);
+  assert.equal(harness.systemTextarea.value, '');
+  assert.equal(harness.getSavedDeclarations(), null);
+  assert.equal(harness.editButton.clicks, 0);
+  assert.ok(harness.document.getElementById('aistudio-agent-reapply-setup'));
+});
+
+test('auto-injection opens and closes the card-based System instructions editor', async () => {
+  const harness = createAutoInjectHarness({ systemInDialog: true });
+  const config = sampleBridgeConfig();
+  harness.bridge.receiveConfig(config);
+
+  await waitFor(
+    () => harness.getSavedDeclarations() === config.function_declarations_json,
+    5000
+  );
+  assert.equal(harness.systemTextarea.value, config.system_instructions);
+  assert.ok(harness.systemCard.clicks >= 1, 'the System instructions card must be opened');
+  assert.ok(harness.systemCloseButton.clicks >= 1, 'the editor dialog must be closed');
+  assert.equal(harness.systemDialog.isConnected, false);
+  assert.ok(harness.systemTextarea.events.includes('input'));
+  assert.ok(harness.systemTextarea.events.includes('change'));
 });

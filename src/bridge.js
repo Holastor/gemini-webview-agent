@@ -29,6 +29,54 @@
   const SUBMIT_ROUND_DELAY_MS = 500;
   const SUBMIT_CARD_GONE_GRACE_MS = 5000;
   const SUBMIT_WARNING_INTERVAL = 4;
+  const CONFIG_REQUEST_RETRY_MS = 2000;
+  const AUTO_INJECT_RETRY_MS = 2000;
+  const TURN_WATCH_INITIAL_DELAY_MS = 300;
+  const TURN_COMPLETION_POLL_MS = 250;
+  const TURN_SETTLE_MS = 800;
+  const TURN_GENERATION_START_TIMEOUT_MS = 30000;
+  const SETUP_BUTTON_ID = 'aistudio-agent-reapply-setup';
+  const SETUP_STYLE_ID = 'aistudio-agent-reapply-style';
+  const PROMPT_TEXTAREA_SELECTORS = [
+    'textarea[aria-label="Enter a prompt"]',
+    'ms-prompt-input-wrapper textarea',
+    'ms-prompt-box textarea',
+    'ms-prompt-input-wrapper textarea[aria-label*="prompt" i]',
+    'ms-chunk-input textarea',
+    'ms-prompt-box ms-autosize-textarea textarea',
+    'textarea.textarea',
+  ];
+  const SYSTEM_INSTRUCTION_SELECTORS = [
+    'textarea[aria-label*="system instruction" i]',
+    'textarea[placeholder*="system instruction" i]',
+    'textarea[placeholder*="tone and style" i]',
+    'textarea[aria-label*="tone and style" i]',
+    '[data-test-id*="system-instruction" i] textarea',
+    '[data-test-id*="systemInstruction" i] textarea',
+    'ms-system-instructions textarea',
+    'ms-system-instruction textarea',
+  ];
+  const SYSTEM_INSTRUCTION_TRIGGER_SELECTORS = [
+    'button.system-instructions-card',
+    'ms-system-instructions-panel button[aria-label="System instructions"]',
+    'ms-system-instructions-panel button',
+  ];
+  const FUNCTION_CALLING_CONTAINER_SELECTORS = [
+    '[data-test-id="functionCallingTooltip"]',
+    '[data-test-id="function-calling-tooltip"]',
+    '[data-test-id*="functionCalling" i]',
+    'ms-function-calling',
+    'ms-function-declarations',
+  ];
+  const GENERATING_SELECTORS = [
+    'button[aria-label="Stop"]',
+    'button[aria-label*="stop generating" i]',
+    'button[aria-label*="stop response" i]',
+    'button[aria-label*="stop run" i]',
+    'ms-run-button button[aria-label*="stop" i]',
+    'button.stoppable-spinner',
+    '.stoppable-spinner',
+  ];
   const LOG_PREFIX = '[aistudio-local-agent]';
   const AI_STUDIO_HOSTNAME = 'aistudio.google.com';
 
@@ -67,6 +115,15 @@
   let busy = false;
   let idSequence = 0;
   let lastWaitingLog = '';
+  let bridgeConfig = null;
+  let lastConfigRequestAt = 0;
+  let setupApplyPromise = null;
+  let autoInjectInFlight = false;
+  let autoInjectCompletedForEmptyChat = false;
+  let autoInjectLastAttemptAt = 0;
+  let setupUiMounted = false;
+  let newChatListenerInstalled = false;
+  let completionCycle = 0;
 
   function log(...args) {
     try {
@@ -148,6 +205,10 @@
   }
 
   function poll() {
+    if (!bridgeConfig && Date.now() - lastConfigRequestAt >= CONFIG_REQUEST_RETRY_MS) {
+      requestConfig();
+    }
+    if (bridgeConfig && bridgeConfig.auto_inject_setup) maybeAutoInject();
     if (busy || inflightBatches.size > 0) return;
     if (!window.ipc || typeof window.ipc.postMessage !== 'function') return;
 
@@ -366,6 +427,7 @@
       try {
         await submitBatchOnce(batch, responsesById);
         log('Batch', batch.id, 'submitted on attempt', round);
+        armTurnCompletionWatch();
         return;
       } catch (error) {
         const now = Date.now();
@@ -451,13 +513,853 @@
       });
   }
 
+  // -----------------------------------------------------------------------
+  // Rust <-> bridge setup configuration
+  // -----------------------------------------------------------------------
+
+  function requestConfig() {
+    lastConfigRequestAt = Date.now();
+    if (!window.ipc || typeof window.ipc.postMessage !== 'function') return;
+    try {
+      window.ipc.postMessage(JSON.stringify({ type: 'get_config' }));
+    } catch (error) {
+      warn('Failed to request configuration from Rust:', error);
+    }
+  }
+
+  function receiveConfig(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    bridgeConfig = {
+      auto_inject_setup: payload.auto_inject_setup !== false,
+      system_instructions:
+        typeof payload.system_instructions === 'string' ? payload.system_instructions : '',
+      function_declarations_json:
+        typeof payload.function_declarations_json === 'string'
+          ? payload.function_declarations_json
+          : '',
+    };
+    autoInjectCompletedForEmptyChat = false;
+    autoInjectLastAttemptAt = 0;
+    ensureSetupUi();
+    log('Received setup configuration from Rust');
+    maybeAutoInject();
+  }
+
+  // -----------------------------------------------------------------------
+  // Generic DOM helpers for the AI Studio setup UI
+  // -----------------------------------------------------------------------
+
+  function isVisibleElement(element) {
+    if (!element) return false;
+    if (element.isConnected === false) return false;
+    try {
+      return element.getClientRects().length > 0;
+    } catch (_error) {
+      return true;
+    }
+  }
+
+  function firstVisible(scope, selectors) {
+    for (const selector of selectors) {
+      for (const element of scope.querySelectorAll(selector)) {
+        if (isVisibleElement(element)) return element;
+      }
+    }
+    return null;
+  }
+
+  function isUsableTextarea(element) {
+    return Boolean(
+      element &&
+        element.tagName === 'TEXTAREA' &&
+        !element.disabled &&
+        !element.readOnly &&
+        isVisibleElement(element)
+    );
+  }
+
+  function findPromptTextarea() {
+    return firstVisible(document, PROMPT_TEXTAREA_SELECTORS);
+  }
+
+  function isNewEmptyChat() {
+    const prompt = findPromptTextarea();
+    if (!prompt) return false;
+    if (typeof prompt.value === 'string' && prompt.value.trim() !== '') return false;
+    if (document.querySelectorAll('ms-chat-turn, .chat-turn-container').length > 0) return false;
+
+    const pathIsNewChat = /(?:^|\/)prompts\/new_chat(?:\/|$)/i.test(location.pathname || '');
+    let titledUntitledPrompt = /untitled prompt/i.test(document.title || '');
+    if (!titledUntitledPrompt) {
+      const titleSelectors = [
+        'header input',
+        'header textarea',
+        'header h1',
+        'header h2',
+        'header [role="heading"]',
+        'ms-prompt-title',
+        '[data-test-id*="title" i]',
+        'input[aria-label*="title" i]',
+        'textarea[aria-label*="title" i]',
+        '.prompt-title',
+        '[contenteditable="true"]',
+      ];
+      for (const selector of titleSelectors) {
+        for (const element of document.querySelectorAll(selector)) {
+          const value =
+            typeof element.value === 'string' ? element.value : element.textContent || '';
+          if (/untitled prompt/i.test(value)) {
+            titledUntitledPrompt = true;
+            break;
+          }
+        }
+        if (titledUntitledPrompt) break;
+      }
+    }
+    return pathIsNewChat || titledUntitledPrompt;
+  }
+
+  function findSystemInstructionsTextarea(promptTextarea) {
+    const excludedPrompt = promptTextarea || findPromptTextarea();
+    for (const selector of SYSTEM_INSTRUCTION_SELECTORS) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (element === excludedPrompt) continue;
+        if (isUsableTextarea(element)) return element;
+      }
+    }
+
+    // Fallback for UI revisions without dedicated aria/placeholder hooks:
+    // find a visible label/heading, climb to the nearest ancestor that owns a
+    // textarea, and ignore the main prompt textarea.
+    const labelSelectors = [
+      'label',
+      'legend',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      '[role="heading"]',
+      '[data-test-id]',
+      '.title',
+      '.section-title',
+      '.mat-expansion-panel-header-title',
+      'mat-panel-title',
+    ];
+    for (const selector of labelSelectors) {
+      for (const label of document.querySelectorAll(selector)) {
+        if (!isVisibleElement(label)) continue;
+        const text = (label.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text.length > 90 || !/system instructions/i.test(text)) continue;
+        let node = label;
+        for (let depth = 0; depth < 7 && node; depth += 1, node = node.parentElement) {
+          const candidates = Array.from(node.querySelectorAll('textarea')).filter(
+            (element) => element !== excludedPrompt && isUsableTextarea(element)
+          );
+          if (candidates.length === 0) continue;
+          const hinted = candidates.find((element) =>
+            /system|instruction|tone|style/i.test(
+              (element.getAttribute('aria-label') || '') +
+                ' ' +
+                (element.getAttribute('placeholder') || '')
+            )
+          );
+          return hinted || candidates[0];
+        }
+      }
+    }
+    return null;
+  }
+
+  function tryExpandSystemInstructions() {
+    for (const element of document.querySelectorAll('[aria-expanded="false"]')) {
+      if (!isVisibleElement(element)) continue;
+      if (/system instructions/i.test(element.textContent || '')) {
+        try {
+          element.click();
+          return true;
+        } catch (_error) {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  function findContainingDialog(element) {
+    if (!element || typeof element.closest !== 'function') return null;
+    const dialog = element.closest(
+      'mat-dialog-container, mat-mdc-dialog-container, [role="dialog"]'
+    );
+    return dialog && isVisibleElement(dialog) ? dialog : null;
+  }
+
+  function maybeOpenSettingsPanel() {
+    const candidates = document.querySelectorAll(
+      'button[aria-label], button[title], [role="button"][aria-label], [role="button"][title]'
+    );
+    for (const button of candidates) {
+      if (!isVisibleElement(button)) continue;
+      const label = (
+        (button.getAttribute('aria-label') || '') +
+        ' ' +
+        (button.getAttribute('title') || '') +
+        ' ' +
+        (button.textContent || '')
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      const expanded = button.getAttribute('aria-expanded');
+      const isRunSettings = /run settings/i.test(label);
+      const asksToShow = /(show|open)\s+(run\s+)?settings/i.test(label);
+      if ((expanded === 'false' && isRunSettings) || (asksToShow && expanded !== 'true')) {
+        try {
+          button.click();
+          return true;
+        } catch (_error) {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  function findFunctionCallingContainer() {
+    return firstVisible(document, FUNCTION_CALLING_CONTAINER_SELECTORS);
+  }
+
+  function findFunctionEditButton(container) {
+    const scope = container || document;
+    const explicit =
+      (container && container.querySelector('button.edit-function-declarations-button')) ||
+      document.querySelector('button.edit-function-declarations-button');
+    if (explicit && isVisibleElement(explicit)) return explicit;
+    for (const button of scope.querySelectorAll('button')) {
+      if (!isVisibleElement(button)) continue;
+      const label = (
+        (button.getAttribute('aria-label') || '') +
+        ' ' +
+        (button.textContent || '')
+      ).toLowerCase();
+      if (/\bedit\b/.test(label) && /function/.test(label)) return button;
+    }
+    return null;
+  }
+
+  function findDeclarationsDialog() {
+    const specific = firstVisible(document, ['ms-edit-function-declarations-dialog']);
+    if (specific) return specific;
+    for (const selector of [
+      'mat-dialog-container',
+      'mat-mdc-dialog-container',
+      '.mat-mdc-dialog-container',
+      '[role="dialog"]',
+    ]) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (!isVisibleElement(element)) continue;
+        const text = element.textContent || '';
+        if (/function declarations/i.test(text) || element.querySelector('textarea')) {
+          return element;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findDeclarationsTextarea(dialog) {
+    if (!dialog) return null;
+    const selectors = [
+      'ms-text-editor textarea',
+      'textarea[placeholder*="Tab"]',
+      'textarea',
+    ];
+    for (const selector of selectors) {
+      for (const element of dialog.querySelectorAll(selector)) {
+        if (isUsableTextarea(element)) return element;
+      }
+    }
+    return null;
+  }
+
+  function findSaveButton(dialog) {
+    if (!dialog) return null;
+    const explicit = firstVisible(dialog, [
+      'button[aria-label="Save the current function declarations"]',
+      'button[aria-label*="save" i]',
+    ]);
+    if (explicit) return explicit;
+    for (const button of dialog.querySelectorAll('button')) {
+      if (!isVisibleElement(button)) continue;
+      if ((button.textContent || '').trim().toLowerCase() === 'save') return button;
+    }
+    return null;
+  }
+
+  function findCancelButton(dialog) {
+    if (!dialog) return null;
+    const explicit = firstVisible(dialog, [
+      'button[aria-label="Cancel"]',
+      'button[aria-label="Close"]',
+      'button[aria-label*="cancel" i]',
+      'button[aria-label*="close" i]',
+      'button.close-button',
+    ]);
+    if (explicit) return explicit;
+    for (const button of dialog.querySelectorAll('button')) {
+      if (!isVisibleElement(button)) continue;
+      const text = (button.textContent || '').trim().toLowerCase();
+      if (text === 'cancel' || text === 'close') return button;
+    }
+    return null;
+  }
+
+  async function closeDeclarationsDialog(dialog) {
+    const button = findCancelButton(dialog || findDeclarationsDialog());
+    if (button) {
+      try {
+        button.click();
+      } catch (_error) {
+        /* Best-effort cleanup. */
+      }
+    }
+    await waitForCondition(() => !findDeclarationsDialog(), 900, 100);
+  }
+
+  async function waitForCondition(predicate, timeoutMs, intervalMs) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        const result = predicate();
+        if (result) return result;
+      } catch (_error) {
+        /* The DOM may be changing while Angular re-renders; keep polling. */
+      }
+      if (Date.now() >= deadline) return null;
+      await delay(intervalMs || 100);
+    }
+  }
+
+  function setNativeTextareaValue(textarea, value) {
+    const descriptor = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value'
+    );
+    try {
+      textarea.focus();
+    } catch (_error) {
+      /* Focusing is best-effort; Angular still receives the events. */
+    }
+    if (descriptor && typeof descriptor.set === 'function') {
+      descriptor.set.call(textarea, value);
+    } else {
+      textarea.value = value;
+    }
+    textarea.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    textarea.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  async function applySystemInstructions(text) {
+    const prompt = findPromptTextarea();
+    let textarea = findSystemInstructionsTextarea(prompt);
+    if (!textarea) {
+      // Current AI Studio renders System instructions as a card/button; its
+      // textarea only exists after opening the editor dialog.
+      const trigger = firstVisible(document, SYSTEM_INSTRUCTION_TRIGGER_SELECTORS);
+      if (trigger) {
+        log('Opening the System instructions editor from its card.');
+        try {
+          trigger.click();
+        } catch (_error) {
+          /* Fall through to the other discovery strategies. */
+        }
+        textarea = await waitForCondition(
+          () => findSystemInstructionsTextarea(findPromptTextarea()),
+          2200,
+          100
+        );
+        if (!textarea) {
+          warn('The System instructions editor did not expose a textarea.', {
+            trigger: (trigger.tagName || '') + '.' + String(trigger.className || '').split(/\s+/).slice(0, 2).join('.'),
+            dialogs: document.querySelectorAll(
+              'mat-dialog-container, mat-mdc-dialog-container, [role="dialog"]'
+            ).length,
+            textareas: Array.from(document.querySelectorAll('textarea'))
+              .slice(0, 8)
+              .map((element) => ({
+                aria: (element.getAttribute('aria-label') || '').slice(0, 80),
+                visible: isVisibleElement(element),
+              })),
+          });
+        }
+      } else {
+        warn('System instructions textarea is absent and its card trigger was not found.');
+      }
+    }
+    if (!textarea) {
+      const expanded = tryExpandSystemInstructions();
+      if (expanded) {
+        textarea = await waitForCondition(
+          () => findSystemInstructionsTextarea(findPromptTextarea()),
+          1200,
+          100
+        );
+      }
+    }
+    if (!textarea) {
+      if (maybeOpenSettingsPanel()) {
+        await delay(300);
+        tryExpandSystemInstructions();
+        textarea = await waitForCondition(
+          () => findSystemInstructionsTextarea(findPromptTextarea()),
+          1600,
+          100
+        );
+      }
+    }
+    if (!textarea) {
+      warn('Could not find the System instructions textarea.');
+      return false;
+    }
+
+    setNativeTextareaValue(textarea, text);
+    await delay(80);
+
+    const dialog = findContainingDialog(textarea);
+    if (dialog) {
+      const closeButton = findCancelButton(dialog);
+      if (!closeButton) {
+        warn('System instructions dialog opened, but its close button was not found.');
+        return false;
+      }
+      closeButton.click();
+      const closed = await waitForCondition(
+        () => !dialog.isConnected || !isVisibleElement(dialog),
+        2200,
+        100
+      );
+      if (!closed) {
+        warn('System instructions dialog did not close.');
+        return false;
+      }
+      await delay(120);
+    }
+
+    log('Applied System instructions.');
+    return true;
+  }
+
+  async function applyFunctionDeclarations(json) {
+    try {
+      JSON.parse(json);
+    } catch (error) {
+      warn('Refusing to inject invalid Function Declarations JSON:', error);
+      return false;
+    }
+
+    let container = findFunctionCallingContainer();
+    if (!container) {
+      if (maybeOpenSettingsPanel()) await delay(300);
+      container = await waitForCondition(findFunctionCallingContainer, 1600, 100);
+    }
+    if (!container) {
+      warn('Could not find the Function calling settings container.');
+      return false;
+    }
+
+    const toggle =
+      container.querySelector('button[role="switch"]') ||
+      (container.closest('mat-slide-toggle')
+        ? container.closest('mat-slide-toggle').querySelector('button[role="switch"]')
+        : null);
+    if (toggle && toggle.getAttribute('aria-checked') !== 'true') {
+      if (toggle.disabled) {
+        warn('Function calling toggle is disabled.');
+        return false;
+      }
+      toggle.click();
+      await delay(350);
+      container = findFunctionCallingContainer() || container;
+    }
+
+    let editButton = findFunctionEditButton(container);
+    if (!editButton) {
+      editButton = await waitForCondition(
+        () => findFunctionEditButton(findFunctionCallingContainer()),
+        2500,
+        100
+      );
+    }
+    if (!editButton) {
+      warn('Could not find the Function calling Edit button.');
+      return false;
+    }
+    if (editButton.disabled) {
+      await waitForCondition(() => !editButton.disabled, 1500, 100);
+    }
+    if (editButton.disabled) {
+      warn('Function calling Edit button stayed disabled.');
+      return false;
+    }
+
+    editButton.click();
+    let dialog = await waitForCondition(findDeclarationsDialog, 3000, 100);
+    if (!dialog) {
+      warn('Function declarations dialog did not open.');
+      return false;
+    }
+
+    try {
+      const codeTab = Array.from(dialog.querySelectorAll('button[role="tab"]')).find((tab) =>
+        /code editor/i.test(tab.textContent || '')
+      );
+      if (codeTab && codeTab.getAttribute('aria-selected') !== 'true') {
+        codeTab.click();
+        await delay(180);
+      }
+
+      const textarea = await waitForCondition(() => findDeclarationsTextarea(dialog), 1600, 100);
+      if (!textarea) {
+        warn('Could not find the Function declarations editor textarea.');
+        await closeDeclarationsDialog(dialog);
+        return false;
+      }
+
+      setNativeTextareaValue(textarea, json);
+      await delay(180);
+
+      const saveButton = await waitForCondition(() => {
+        const currentDialog = dialog.isConnected ? dialog : findDeclarationsDialog();
+        return currentDialog ? findSaveButton(currentDialog) : null;
+      }, 1600, 100);
+      if (!saveButton) {
+        warn('Could not find the Save button in the Function declarations dialog.');
+        await closeDeclarationsDialog(dialog);
+        return false;
+      }
+      if (saveButton.disabled) {
+        await waitForCondition(() => !saveButton.disabled, 1200, 100);
+      }
+      if (saveButton.disabled) {
+        warn('Save button stayed disabled after inserting the declarations.');
+        await closeDeclarationsDialog(dialog);
+        return false;
+      }
+
+      saveButton.click();
+      const closed = await waitForCondition(() => !findDeclarationsDialog(), 3000, 100);
+      if (!closed) {
+        warn('Function declarations dialog did not close after Save.');
+        await closeDeclarationsDialog(dialog);
+        return false;
+      }
+      await delay(180);
+      log('Applied Function declarations.');
+      return true;
+    } catch (error) {
+      warn('Failed while applying Function declarations:', error);
+      await closeDeclarationsDialog(dialog);
+      return false;
+    }
+  }
+
+  function applySetup(reason) {
+    if (setupApplyPromise) return setupApplyPromise;
+    setupApplyPromise = (async () => {
+      const config = bridgeConfig;
+      if (!config) return { systemOk: false, functionsOk: false };
+
+      log('Applying AI Studio setup (' + reason + ').');
+      const prompt = findPromptTextarea();
+      if (!findSystemInstructionsTextarea(prompt) && !findFunctionCallingContainer()) {
+        if (maybeOpenSettingsPanel()) await delay(300);
+      }
+
+      let systemOk = false;
+      let functionsOk = false;
+      try {
+        systemOk = await applySystemInstructions(config.system_instructions);
+      } catch (error) {
+        warn('System instructions injection failed:', error);
+      }
+      try {
+        functionsOk = await applyFunctionDeclarations(config.function_declarations_json);
+      } catch (error) {
+        warn('Function declarations injection failed:', error);
+      }
+      log('Setup injection result:', { systemOk, functionsOk });
+      return { systemOk, functionsOk };
+    })().finally(() => {
+      setupApplyPromise = null;
+    });
+    return setupApplyPromise;
+  }
+
+  function maybeAutoInject() {
+    if (!bridgeConfig || !bridgeConfig.auto_inject_setup) return undefined;
+    if (!isNewEmptyChat()) {
+      autoInjectCompletedForEmptyChat = false;
+      return undefined;
+    }
+    if (autoInjectCompletedForEmptyChat || autoInjectInFlight) return undefined;
+    if (busy || inflightBatches.size > 0) return undefined;
+    const now = Date.now();
+    if (now - autoInjectLastAttemptAt < AUTO_INJECT_RETRY_MS) return undefined;
+
+    autoInjectLastAttemptAt = now;
+    autoInjectInFlight = true;
+    const attempt = applySetup('auto')
+      .then((result) => {
+        if (result.systemOk && result.functionsOk) {
+          autoInjectCompletedForEmptyChat = true;
+          log('Auto-injected System instructions and Function declarations for the new chat.');
+        } else {
+          warn('Auto-injection incomplete; will retry while this empty chat remains open.');
+        }
+      })
+      .catch((error) => {
+        warn('Auto-injection failed:', error);
+      })
+      .finally(() => {
+        autoInjectInFlight = false;
+      });
+    return attempt;
+  }
+
+  // -----------------------------------------------------------------------
+  // Manual re-apply button and Ctrl+Shift+I shortcut
+  // -----------------------------------------------------------------------
+
+  async function runManualSetup() {
+    if (!bridgeConfig) {
+      warn('Setup configuration is not loaded yet.');
+      return;
+    }
+    const button = document.getElementById(SETUP_BUTTON_ID);
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Applying AI setup…';
+    }
+    try {
+      const result = await applySetup('manual');
+      autoInjectCompletedForEmptyChat = true;
+      autoInjectLastAttemptAt = Date.now();
+      if (result.systemOk && result.functionsOk) {
+        if (button) button.textContent = 'AI setup applied';
+        log('Manual AI Studio setup injection completed.');
+      } else {
+        if (button) button.textContent = 'Re-apply AI setup';
+        warn('Manual setup injection was incomplete:', result);
+      }
+      if (button) {
+        button.disabled = false;
+        setTimeout(() => {
+          if (button.isConnected) button.textContent = 'Re-apply AI setup';
+        }, 2400);
+      }
+    } catch (error) {
+      warn('Manual setup injection failed:', error);
+      if (button) {
+        button.disabled = false;
+        button.textContent = 'Re-apply AI setup';
+      }
+    }
+  }
+
+  function onSetupHotkey(event) {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.shiftKey &&
+      typeof event.key === 'string' &&
+      event.key.toLowerCase() === 'i'
+    ) {
+      event.preventDefault();
+      if (typeof event.stopImmediatePropagation === 'function') {
+        event.stopImmediatePropagation();
+      }
+      runManualSetup();
+    }
+  }
+
+  function installNewChatListener() {
+    if (newChatListenerInstalled) return;
+    newChatListenerInstalled = true;
+    document.addEventListener(
+      'click',
+      (event) => {
+        const target = event.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const button = target.closest('button, [role="button"], a');
+        if (!button) return;
+        const label = (
+          (button.getAttribute('aria-label') || '') +
+          ' ' +
+          (button.textContent || '')
+        ).toLowerCase();
+        const isNewChat =
+          /\bnew chat\b/.test(label) ||
+          (typeof button.matches === 'function' &&
+            button.matches('button[data-test-clear="outside"]'));
+        if (!isNewChat) return;
+        autoInjectCompletedForEmptyChat = false;
+        autoInjectLastAttemptAt = 0;
+        setTimeout(() => {
+          if (bridgeConfig && bridgeConfig.auto_inject_setup) maybeAutoInject();
+        }, 600);
+      },
+      true
+    );
+  }
+
+  function ensureSetupUi() {
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', ensureSetupUi, { once: true });
+      return;
+    }
+    installNewChatListener();
+
+    if (!document.getElementById(SETUP_STYLE_ID)) {
+      const style = document.createElement('style');
+      style.id = SETUP_STYLE_ID;
+      style.textContent = `
+        #${SETUP_BUTTON_ID} {
+          position: fixed !important;
+          right: 18px !important;
+          bottom: 18px !important;
+          z-index: 2147483646 !important;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 7px 11px;
+          border-radius: 999px;
+          border: 1px solid rgba(126, 166, 255, 0.42);
+          background: rgba(15, 20, 30, 0.88);
+          color: #dce9ff;
+          font: 600 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+          box-shadow: 0 8px 26px rgba(0, 0, 0, 0.34);
+          opacity: 0.58;
+          cursor: pointer;
+          transition: opacity 120ms ease, background 120ms ease;
+        }
+        #${SETUP_BUTTON_ID}:hover {
+          opacity: 1;
+          background: rgba(24, 34, 52, 0.97);
+        }
+        #${SETUP_BUTTON_ID}:disabled {
+          opacity: 0.38;
+          cursor: wait;
+        }
+      `;
+      (document.head || document.body).appendChild(style);
+    }
+
+    if (!document.getElementById(SETUP_BUTTON_ID)) {
+      const button = document.createElement('button');
+      button.id = SETUP_BUTTON_ID;
+      button.type = 'button';
+      button.textContent = 'Re-apply AI setup';
+      button.title =
+        'Re-apply System instructions and Function declarations (Ctrl+Shift+I)';
+      button.setAttribute(
+        'aria-label',
+        'Re-apply System instructions and Function declarations'
+      );
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        runManualSetup();
+      });
+      document.body.appendChild(button);
+    }
+
+    if (!setupUiMounted) {
+      setupUiMounted = true;
+      document.addEventListener('keydown', onSetupHotkey, true);
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Turn completion signal (used by Rust for taskbar/dock notifications)
+  // -----------------------------------------------------------------------
+
+  function isGenerating() {
+    for (const selector of GENERATING_SELECTORS) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (isVisibleElement(element)) return true;
+      }
+    }
+    for (const button of document.querySelectorAll('button')) {
+      if (!isVisibleElement(button)) continue;
+      const label = (button.getAttribute('aria-label') || button.textContent || '')
+        .trim()
+        .toLowerCase();
+      if (label === 'stop' || label === 'stop run' || label === 'stop response') return true;
+    }
+    return false;
+  }
+
+  function postTurnCompleted() {
+    if (!window.ipc || typeof window.ipc.postMessage !== 'function') return;
+    try {
+      window.ipc.postMessage(JSON.stringify({ type: 'turn_completed' }));
+      log('Agent turn completed.');
+    } catch (error) {
+      warn('Failed to post turn_completed:', error);
+    }
+  }
+
+  async function watchTurnCompletion(cycle) {
+    const startedAt = Date.now();
+    let sawGenerating = false;
+
+    for (;;) {
+      if (cycle !== completionCycle) return;
+      if (busy || inflightBatches.size > 0) return;
+      if (collectPendingCards().length > 0) return;
+
+      const generating = isGenerating();
+      if (generating) {
+        sawGenerating = true;
+      } else if (sawGenerating) {
+        await delay(TURN_SETTLE_MS);
+        if (cycle !== completionCycle) return;
+        if (busy || inflightBatches.size > 0) return;
+        if (collectPendingCards().length > 0) return;
+        if (isGenerating()) {
+          sawGenerating = true;
+          await delay(TURN_COMPLETION_POLL_MS);
+          continue;
+        }
+        postTurnCompleted();
+        return;
+      } else if (Date.now() - startedAt > TURN_GENERATION_START_TIMEOUT_MS) {
+        warn('Turn-completion watcher timed out before generation started; no notification sent.');
+        return;
+      }
+      await delay(TURN_COMPLETION_POLL_MS);
+    }
+  }
+
+  function armTurnCompletionWatch() {
+    completionCycle += 1;
+    const cycle = completionCycle;
+    setTimeout(() => {
+      watchTurnCompletion(cycle).catch((error) => {
+        warn('Turn-completion watcher failed:', error);
+      });
+    }, TURN_WATCH_INITIAL_DELAY_MS);
+  }
+
   const bridge = Object.freeze({
-    version: '1.0.0',
+    version: '1.1.0',
     deliver,
+    receiveConfig,
+    reapplySetup: runManualSetup,
   });
   // Rust evaluates window.__aistudioAgentBridge.deliver(...) to hand results back.
   window.__aistudioAgentBridge = bridge;
 
   log('Bridge active on', location.origin);
+  requestConfig();
   setInterval(poll, POLL_INTERVAL_MS);
 })();
