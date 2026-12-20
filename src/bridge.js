@@ -36,6 +36,34 @@
   const TURN_GENERATION_START_TIMEOUT_MS = 30000;
   const SETUP_BUTTON_ID = 'aistudio-agent-reapply-setup';
   const SETUP_STYLE_ID = 'aistudio-agent-reapply-style';
+  const CONFIRM_HOST_ID = 'aistudio-agent-confirm-host';
+  const CONFIRM_CARD_ID = 'aistudio-agent-confirm-card';
+  const CONFIRM_BADGE_ID = 'aistudio-agent-confirm-badge';
+  const CONFIRM_TOOL_ID = 'aistudio-agent-confirm-tool';
+  const CONFIRM_SUMMARY_ID = 'aistudio-agent-confirm-summary';
+  const CONFIRM_COPY_ID = 'aistudio-agent-confirm-copy';
+  const CONFIRM_DETAILS_ID = 'aistudio-agent-confirm-details';
+  const CONFIRM_DIFF_ID = 'aistudio-agent-confirm-diff';
+  const CONFIRM_NOTE_ID = 'aistudio-agent-confirm-note';
+  const CONFIRM_ACCEPT_ID = 'aistudio-agent-confirm-accept';
+  const CONFIRM_DENY_ID = 'aistudio-agent-confirm-deny';
+  const CONFIRM_REMEMBER_ID = 'aistudio-agent-confirm-remember';
+  const CONFIRM_RESET_ID = 'aistudio-agent-reset-remembered';
+  const CONFIRM_STYLE_ID = 'aistudio-agent-confirm-style';
+  const PROMPT_COMPOSER_SELECTORS = [
+    'ms-prompt-box',
+    'ms-prompt-input-wrapper',
+    'form.input-form',
+    'ms-prompt-input',
+  ];
+  const CONFIRM_BADGE_COLORS = {
+    EDIT: { fg: '#8ab4f8', bg: 'rgba(138, 180, 248, 0.16)' },
+    WRITE: { fg: '#81c995', bg: 'rgba(129, 201, 149, 0.16)' },
+    DELETE: { fg: '#f28b82', bg: 'rgba(242, 139, 130, 0.16)' },
+    MOVE: { fg: '#fdd663', bg: 'rgba(253, 214, 99, 0.16)' },
+    REVERT: { fg: '#ff8bcb', bg: 'rgba(255, 139, 203, 0.16)' },
+    SHELL: { fg: '#c58af9', bg: 'rgba(197, 138, 249, 0.16)' },
+  };
   const PROMPT_TEXTAREA_SELECTORS = [
     'textarea[aria-label="Enter a prompt"]',
     'ms-prompt-input-wrapper textarea',
@@ -130,6 +158,10 @@
   let setupUiMounted = false;
   let newChatListenerInstalled = false;
   let completionCycle = 0;
+  const rememberedConfirmations = new Set();
+  const confirmationQueue = [];
+  let activeConfirmation = null;
+  let confirmationUiInstalled = false;
 
   function log(...args) {
     try {
@@ -548,6 +580,12 @@
           ? payload.function_declarations_json
           : '',
     };
+    if (Array.isArray(payload.remembered_confirmations)) {
+      rememberedConfirmations.clear();
+      for (const toolName of payload.remembered_confirmations) {
+        if (typeof toolName === 'string' && toolName) rememberedConfirmations.add(toolName);
+      }
+    }
     autoInjectCompletedForEmptyChat = false;
     autoInjectLastAttemptAt = 0;
     ensureSetupUi();
@@ -1137,6 +1175,643 @@
   }
 
   // -----------------------------------------------------------------------
+  // In-app confirmations with diff previews
+  // -----------------------------------------------------------------------
+
+  function normalizeConfirmationRequest(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const hasId =
+      (typeof raw.id === 'number' && Number.isFinite(raw.id)) ||
+      (typeof raw.id === 'string' && raw.id.length > 0);
+    if (!hasId) return null;
+    if (typeof raw.tool_name !== 'string' || !raw.tool_name.trim()) return null;
+
+    const actionBadge =
+      typeof raw.action_badge === 'string' && raw.action_badge.trim()
+        ? raw.action_badge.trim().toUpperCase().slice(0, 32)
+        : 'ACTION';
+    const summary = (typeof raw.summary === 'string' ? raw.summary : '').trim();
+    const details = (typeof raw.details === 'string' ? raw.details : '').trim();
+    return {
+      id: raw.id,
+      tool_name: raw.tool_name.trim().slice(0, 128),
+      action_badge: actionBadge,
+      summary: (summary || raw.tool_name.trim()).slice(0, 4096),
+      details: details.slice(0, 4096),
+      diff_preview: typeof raw.diff_preview === 'string' ? raw.diff_preview : null,
+    };
+  }
+
+  function confirmationIdExists(id) {
+    if (activeConfirmation && activeConfirmation.id === id) return true;
+    return confirmationQueue.some((pending) => pending.id === id);
+  }
+
+  function ensureConfirmationStyle() {
+    if (document.getElementById(CONFIRM_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = CONFIRM_STYLE_ID;
+    style.textContent = `
+      #${CONFIRM_HOST_ID} {
+        width: 100%;
+        max-width: 760px;
+        margin: 0 auto 10px;
+        box-sizing: border-box;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      #${CONFIRM_HOST_ID}.aistudio-agent-confirm-host-floating {
+        position: fixed !important;
+        left: 50% !important;
+        bottom: 160px !important;
+        transform: translateX(-50%) !important;
+        z-index: 2147483645 !important;
+        width: min(760px, calc(100vw - 32px)) !important;
+      }
+      #${CONFIRM_CARD_ID} {
+        background: #1e1f20;
+        border: 1px solid #333537;
+        border-radius: 12px;
+        color: #e3e3e3;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+        overflow: hidden;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+      .aistudio-agent-confirm-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 12px 8px;
+      }
+      #${CONFIRM_BADGE_ID} {
+        display: inline-flex;
+        align-items: center;
+        flex: 0 0 auto;
+        padding: 4px 6px;
+        border-radius: 6px;
+        font: 700 10px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        letter-spacing: 0.06em;
+        color: #c4c7c5;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      #${CONFIRM_TOOL_ID} {
+        flex: 0 0 auto;
+        color: #e8eaed;
+        font: 600 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #${CONFIRM_SUMMARY_ID} {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: #c4c7c5;
+        font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #${CONFIRM_COPY_ID} {
+        appearance: none;
+        flex: 0 0 auto;
+        border: 1px solid #3c4043;
+        border-radius: 7px;
+        background: #26282a;
+        color: #c4c7c5;
+        font: 600 11px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        padding: 5px 8px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${CONFIRM_COPY_ID}:hover {
+        background: #333537;
+        color: #f1f3f4;
+      }
+      #${CONFIRM_DETAILS_ID} {
+        padding: 0 12px 8px;
+        color: #bdc1c6;
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      #${CONFIRM_DIFF_ID} {
+        margin: 0 12px 8px;
+        max-height: 220px;
+        overflow-y: auto;
+        overflow-x: auto;
+        background: #17181a;
+        border: 1px solid #2b2d31;
+        border-radius: 8px;
+        padding: 6px 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      .aistudio-agent-confirm-diff-line {
+        display: block;
+        padding: 1px 10px;
+        white-space: pre;
+        min-width: max-content;
+        color: #c4c7c5;
+      }
+      .aistudio-agent-confirm-diff-add {
+        background: rgba(76, 175, 80, 0.16);
+        color: #81c995;
+      }
+      .aistudio-agent-confirm-diff-del {
+        background: rgba(244, 67, 54, 0.16);
+        color: #f28b82;
+      }
+      .aistudio-agent-confirm-diff-hunk {
+        color: #8ab4f8;
+      }
+      .aistudio-agent-confirm-diff-meta {
+        color: #9aa0a6;
+        font-style: italic;
+      }
+      #${CONFIRM_NOTE_ID} {
+        padding: 0 12px 9px;
+        color: #9aa0a6;
+        font-size: 11px;
+      }
+      .aistudio-agent-confirm-footer {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px 12px;
+        border-top: 1px solid #333537;
+        background: #1a1b1c;
+      }
+      .aistudio-agent-confirm-remember {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-right: auto;
+        color: #c4c7c5;
+        font-size: 12px;
+        cursor: pointer;
+        user-select: none;
+      }
+      .aistudio-agent-confirm-remember input {
+        margin: 0;
+        accent-color: #8ab4f8;
+      }
+      .aistudio-agent-confirm-button {
+        appearance: none;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 8px 14px;
+        font: 600 12px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        cursor: pointer;
+      }
+      #${CONFIRM_ACCEPT_ID} {
+        background: #e8eaed;
+        color: #202124;
+      }
+      #${CONFIRM_ACCEPT_ID}:hover {
+        background: #ffffff;
+      }
+      #${CONFIRM_DENY_ID} {
+        background: #2b2d31;
+        color: #e8eaed;
+        border-color: #484b4e;
+      }
+      #${CONFIRM_DENY_ID}:hover {
+        background: #3a3c3f;
+      }
+    `;
+    const parent = document.head || document.body;
+    if (parent) parent.appendChild(style);
+  }
+
+  function onConfirmationKeydown(event) {
+    const confirmation = activeConfirmation;
+    if (!confirmation) return;
+    if (event.isComposing || event.repeat) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === 'function') {
+        event.stopImmediatePropagation();
+      }
+      resolveActiveConfirmation(false, false, confirmation);
+      return;
+    }
+    if (event.key !== 'Enter') return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (confirmationFocusIsInMainPrompt()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') {
+      event.stopImmediatePropagation();
+    }
+    resolveActiveConfirmation(true, confirmationRememberChecked(), confirmation);
+  }
+
+  function ensureConfirmationUi() {
+    ensureConfirmationStyle();
+    if (!confirmationUiInstalled) {
+      confirmationUiInstalled = true;
+      document.addEventListener('keydown', onConfirmationKeydown, true);
+    }
+  }
+
+  function confirmationFocusIsInMainPrompt() {
+    const active = document.activeElement;
+    if (!active) return false;
+    const prompt = findPromptTextarea();
+    if (prompt && active === prompt) return true;
+    if (typeof active.closest === 'function') {
+      try {
+        if (active.closest(PROMPT_COMPOSER_SELECTORS.join(', '))) return true;
+      } catch (_error) {
+        /* Ignore elements without selector support. */
+      }
+    }
+    return false;
+  }
+
+  function confirmationRememberChecked() {
+    const checkbox = document.getElementById(CONFIRM_REMEMBER_ID);
+    return Boolean(checkbox && checkbox.checked);
+  }
+
+  function createConfirmationElement(tagName, className, text) {
+    const element = document.createElement(tagName);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+
+  function findPromptComposer() {
+    for (const selector of PROMPT_COMPOSER_SELECTORS) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (isVisibleElement(element)) return element;
+      }
+    }
+    return null;
+  }
+
+  function createConfirmationHost() {
+    const host = document.createElement('div');
+    host.id = CONFIRM_HOST_ID;
+    host.className = 'aistudio-agent-confirm-host';
+
+    const composer = findPromptComposer();
+    const parent = composer && composer.parentElement;
+    if (composer && parent && typeof parent.insertBefore === 'function') {
+      parent.insertBefore(host, composer);
+      host.style.width = '100%';
+      host.style.maxWidth = '760px';
+      host.style.margin = '0 auto 10px';
+      host.style.boxSizing = 'border-box';
+      log('Mounted confirmation card above the prompt composer.');
+    } else if (document.body) {
+      host.className += ' aistudio-agent-confirm-host-floating';
+      host.style.position = 'fixed';
+      host.style.left = '50%';
+      host.style.bottom = '160px';
+      host.style.transform = 'translateX(-50%)';
+      host.style.zIndex = '2147483645';
+      host.style.width = 'min(760px, calc(100vw - 32px))';
+      document.body.appendChild(host);
+      log('Mounted confirmation card as a floating fallback.');
+    } else {
+      warn('Cannot mount confirmation card: document body is unavailable.');
+      return null;
+    }
+    return host;
+  }
+
+  function removeConfirmationHost() {
+    const host = document.getElementById(CONFIRM_HOST_ID);
+    if (!host) return;
+    if (typeof host.remove === 'function') {
+      host.remove();
+    } else if (host.parentElement && typeof host.parentElement.removeChild === 'function') {
+      host.parentElement.removeChild(host);
+    }
+  }
+
+  function appendDiffPreview(card, diffPreview) {
+    if (typeof diffPreview !== 'string' || !diffPreview) return;
+    const lines = diffPreview.replace(/\r\n/g, '\n').split('\n');
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    if (lines.length === 0) return;
+
+    const diff = createConfirmationElement('div', '', '');
+    diff.id = CONFIRM_DIFF_ID;
+    const baseClass = 'aistudio-agent-confirm-diff-line';
+    for (const line of lines) {
+      let className = baseClass;
+      if (line.startsWith('@@')) {
+        className += ' aistudio-agent-confirm-diff-hunk';
+      } else if (line.startsWith('+++') || line.startsWith('---')) {
+        className += ' aistudio-agent-confirm-diff-hunk';
+      } else if (line.startsWith('+')) {
+        className += ' aistudio-agent-confirm-diff-add';
+      } else if (line.startsWith('-')) {
+        className += ' aistudio-agent-confirm-diff-del';
+      } else if (line.trim() === '... truncated ...') {
+        className += ' aistudio-agent-confirm-diff-meta';
+      }
+      diff.appendChild(createConfirmationElement('div', className, line));
+    }
+    card.appendChild(diff);
+  }
+
+  async function writeClipboardText(text) {
+    const navigatorObject = window.navigator;
+    if (
+      navigatorObject &&
+      navigatorObject.clipboard &&
+      typeof navigatorObject.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigatorObject.clipboard.writeText(text);
+        return true;
+      } catch (_error) {
+        /* Fall through to the selection-based fallback. */
+      }
+    }
+    if (!document.body) return false;
+    const fallback = document.createElement('textarea');
+    fallback.value = text;
+    fallback.style.position = 'fixed';
+    fallback.style.opacity = '0';
+    document.body.appendChild(fallback);
+    try {
+      fallback.focus();
+      if (typeof fallback.select === 'function') fallback.select();
+      return Boolean(document.execCommand && document.execCommand('copy'));
+    } catch (_error) {
+      return false;
+    } finally {
+      if (typeof fallback.remove === 'function') fallback.remove();
+    }
+  }
+
+  function copyConfirmationSummary(confirmation, button) {
+    const text = confirmation.summary || confirmation.tool_name;
+    writeClipboardText(text)
+      .then((copied) => {
+        if (!copied) {
+          warn('Could not copy confirmation summary.');
+          return;
+        }
+        button.textContent = 'Copied';
+        setTimeout(() => {
+          if (button.isConnected !== false) button.textContent = 'Copy';
+        }, 1600);
+      })
+      .catch((error) => warn('Could not copy confirmation summary:', error));
+  }
+
+  function sendConfirmResult(confirmation, allow, remember) {
+    if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
+      warn('Cannot send confirmation result: IPC bridge is unavailable.');
+      return;
+    }
+    try {
+      window.ipc.postMessage(
+        JSON.stringify({
+          type: 'confirm_result',
+          id: confirmation.id,
+          allow: Boolean(allow),
+          remember: Boolean(remember),
+        })
+      );
+    } catch (error) {
+      warn('Failed to send confirmation result:', error);
+    }
+  }
+
+  function updateRememberedResetButton() {
+    const button = document.getElementById(CONFIRM_RESET_ID);
+    if (!button) return;
+    const count = rememberedConfirmations.size;
+    button.style.display = count > 0 ? 'inline-flex' : 'none';
+    button.textContent = count > 0 ? `Reset remembered (${count})` : 'Reset remembered';
+    button.title =
+      count > 0
+        ? 'Clear tools remembered for this session (not saved to config.json)'
+        : 'No tools remembered for this session';
+  }
+
+  function rememberConfirmation(toolName) {
+    if (!toolName) return;
+    if (rememberedConfirmations.has(toolName)) return;
+    rememberedConfirmations.add(toolName);
+    updateRememberedResetButton();
+    log('Remembered confirmation permission for', toolName, 'for this session.');
+  }
+
+  function clearRememberedSessionConfirmations() {
+    if (rememberedConfirmations.size === 0) return;
+    rememberedConfirmations.clear();
+    updateRememberedResetButton();
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      try {
+        window.ipc.postMessage(JSON.stringify({ type: 'clear_remembered_confirmations' }));
+      } catch (error) {
+        warn('Failed to clear remembered confirmations in Rust:', error);
+      }
+    }
+    log('Cleared remembered confirmation permissions for this session.');
+  }
+
+  function showNextConfirmation() {
+    if (activeConfirmation) return;
+    if (confirmationQueue.length === 0) {
+      removeConfirmationHost();
+      return;
+    }
+    activeConfirmation = confirmationQueue.shift();
+    renderConfirmationCard(activeConfirmation);
+  }
+
+  function renderConfirmationCard(confirmation) {
+    removeConfirmationHost();
+    const host = createConfirmationHost();
+    if (!host) return;
+
+    const card = createConfirmationElement('div', '', '');
+    card.id = CONFIRM_CARD_ID;
+    card.setAttribute('role', 'region');
+    card.setAttribute('aria-label', 'Tool action confirmation');
+
+    const header = createConfirmationElement('div', 'aistudio-agent-confirm-header', '');
+    const badge = createConfirmationElement(
+      'span',
+      'aistudio-agent-confirm-badge',
+      confirmation.action_badge
+    );
+    badge.id = CONFIRM_BADGE_ID;
+    const badgeColors =
+      CONFIRM_BADGE_COLORS[confirmation.action_badge] || {
+        fg: '#c4c7c5',
+        bg: 'rgba(255, 255, 255, 0.08)',
+      };
+    badge.style.color = badgeColors.fg;
+    badge.style.background = badgeColors.bg;
+
+    const tool = createConfirmationElement(
+      'span',
+      'aistudio-agent-confirm-tool',
+      confirmation.tool_name
+    );
+    tool.id = CONFIRM_TOOL_ID;
+
+    const summary = createConfirmationElement(
+      'span',
+      'aistudio-agent-confirm-summary',
+      confirmation.summary
+    );
+    summary.id = CONFIRM_SUMMARY_ID;
+    summary.title = confirmation.summary;
+
+    const copyButton = createConfirmationElement('button', '', 'Copy');
+    copyButton.type = 'button';
+    copyButton.id = CONFIRM_COPY_ID;
+    copyButton.title = 'Copy the path or command';
+    copyButton.addEventListener('click', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      copyConfirmationSummary(confirmation, copyButton);
+    });
+
+    header.appendChild(badge);
+    header.appendChild(tool);
+    header.appendChild(summary);
+    header.appendChild(copyButton);
+    card.appendChild(header);
+
+    if (confirmation.details) {
+      const details = createConfirmationElement(
+        'div',
+        'aistudio-agent-confirm-details',
+        confirmation.details
+      );
+      details.id = CONFIRM_DETAILS_ID;
+      card.appendChild(details);
+    }
+
+    appendDiffPreview(card, confirmation.diff_preview);
+
+    const note = createConfirmationElement(
+      'div',
+      '',
+      'Write/shell actions modify your local workspace.'
+    );
+    note.id = CONFIRM_NOTE_ID;
+    card.appendChild(note);
+
+    const footer = createConfirmationElement('div', 'aistudio-agent-confirm-footer', '');
+    const rememberLabel = createConfirmationElement(
+      'label',
+      'aistudio-agent-confirm-remember',
+      ''
+    );
+    const remember = document.createElement('input');
+    remember.type = 'checkbox';
+    remember.id = CONFIRM_REMEMBER_ID;
+    remember.checked = false;
+    rememberLabel.appendChild(remember);
+    rememberLabel.appendChild(
+      createConfirmationElement('span', '', 'Remember for this session')
+    );
+
+    const denyButton = createConfirmationElement(
+      'button',
+      'aistudio-agent-confirm-button',
+      'Deny'
+    );
+    denyButton.type = 'button';
+    denyButton.id = CONFIRM_DENY_ID;
+    denyButton.addEventListener('click', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      resolveActiveConfirmation(false, false, confirmation);
+    });
+
+    const acceptButton = createConfirmationElement(
+      'button',
+      'aistudio-agent-confirm-button',
+      'Confirm'
+    );
+    acceptButton.type = 'button';
+    acceptButton.id = CONFIRM_ACCEPT_ID;
+    acceptButton.addEventListener('click', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      resolveActiveConfirmation(true, confirmationRememberChecked(), confirmation);
+    });
+
+    footer.appendChild(rememberLabel);
+    footer.appendChild(denyButton);
+    footer.appendChild(acceptButton);
+    card.appendChild(footer);
+
+    host.appendChild(card);
+  }
+
+  function resolveActiveConfirmation(allow, remember, expected) {
+    const confirmation = activeConfirmation;
+    if (!confirmation) return;
+    if (expected && confirmation !== expected) return;
+
+    activeConfirmation = null;
+    removeConfirmationHost();
+
+    const shouldRemember = Boolean(allow && remember);
+    if (shouldRemember) rememberConfirmation(confirmation.tool_name);
+    sendConfirmResult(confirmation, allow, shouldRemember);
+
+    if (shouldRemember) {
+      const remaining = [];
+      const autoApproved = [];
+      for (const queued of confirmationQueue.splice(0)) {
+        if (queued.tool_name === confirmation.tool_name) autoApproved.push(queued);
+        else remaining.push(queued);
+      }
+      confirmationQueue.push(...remaining);
+      for (const queued of autoApproved) {
+        log('Auto-approved queued confirmation for remembered tool', queued.tool_name);
+        sendConfirmResult(queued, true, true);
+      }
+    }
+
+    showNextConfirmation();
+  }
+
+  function requestConfirm(raw) {
+    const confirmation = normalizeConfirmationRequest(raw);
+    if (!confirmation) {
+      warn('Ignoring malformed confirmation request from Rust.');
+      return;
+    }
+    if (confirmationIdExists(confirmation.id)) {
+      warn('Ignoring duplicate confirmation request:', confirmation.id);
+      return;
+    }
+
+    ensureSetupUi();
+    ensureConfirmationUi();
+
+    if (rememberedConfirmations.has(confirmation.tool_name)) {
+      log('Auto-approving remembered confirmation for', confirmation.tool_name);
+      sendConfirmResult(confirmation, true, true);
+      return;
+    }
+
+    confirmationQueue.push(confirmation);
+    log(
+      'Confirmation requested:',
+      confirmation.action_badge,
+      confirmation.tool_name,
+      confirmation.summary
+    );
+    showNextConfirmation();
+  }
+
+  // -----------------------------------------------------------------------
   // Manual re-apply button and Ctrl+Shift+I shortcut
   // -----------------------------------------------------------------------
 
@@ -1259,6 +1934,28 @@
           opacity: 0.38;
           cursor: wait;
         }
+        #${CONFIRM_RESET_ID} {
+          position: fixed !important;
+          right: 18px !important;
+          bottom: 58px !important;
+          z-index: 2147483646 !important;
+          display: none;
+          align-items: center;
+          gap: 6px;
+          padding: 6px 10px;
+          border-radius: 999px;
+          border: 1px solid rgba(255, 193, 7, 0.38);
+          background: rgba(38, 28, 10, 0.9);
+          color: #ffe7a3;
+          font: 600 11px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+          box-shadow: 0 8px 26px rgba(0, 0, 0, 0.34);
+          opacity: 0.82;
+          cursor: pointer;
+        }
+        #${CONFIRM_RESET_ID}:hover {
+          opacity: 1;
+          background: rgba(52, 38, 12, 0.97);
+        }
       `;
       (document.head || document.body).appendChild(style);
     }
@@ -1281,6 +1978,26 @@
       });
       document.body.appendChild(button);
     }
+
+    if (!document.getElementById(CONFIRM_RESET_ID)) {
+      const resetButton = document.createElement('button');
+      resetButton.id = CONFIRM_RESET_ID;
+      resetButton.type = 'button';
+      resetButton.textContent = 'Reset remembered';
+      resetButton.title = 'No tools remembered for this session';
+      resetButton.style.display = 'none';
+      resetButton.setAttribute(
+        'aria-label',
+        'Clear tools remembered for this session'
+      );
+      resetButton.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        clearRememberedSessionConfirmations();
+      });
+      document.body.appendChild(resetButton);
+    }
+    updateRememberedResetButton();
 
     if (!setupUiMounted) {
       setupUiMounted = true;
@@ -1425,6 +2142,7 @@
     deliver,
     receiveConfig,
     reapplySetup: runManualSetup,
+    requestConfirm,
   });
   // Rust evaluates window.__aistudioAgentBridge.deliver(...) to hand results back.
   window.__aistudioAgentBridge = bridge;

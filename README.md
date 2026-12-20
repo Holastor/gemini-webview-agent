@@ -16,7 +16,7 @@ No browser extension, userscript manager, HTTP proxy, or paid Gemini API key is 
 - **Automatic AI Studio setup:** on a new empty chat, the bridge fetches the current configuration through IPC and fills the System instructions field, enables Function calling, opens the declarations editor, inserts the JSON, and saves the dialog.
 - **Manual re-apply:** a small floating **Re-apply AI setup** button and the `Ctrl+Shift+I` shortcut reapply both settings in any chat when Google changes the layout or after a **New Chat** click.
 - **Nine local tools:** `list_dir`, `read_file`, `write_file`, `search_code`, `run_command`, `edit_file`, `git_diff`, `get_outline`, and `manage_file`.
-- **Confirmation guardrails:** when `confirm_destructive` is enabled, a native `rfd::MessageDialog` asks before `write_file`, `edit_file`, `manage_file`, `git_diff(revert=true)`, and `run_command`.
+- **In-app confirmation cards:** when `confirm_destructive` is enabled, `write_file`, `edit_file`, `manage_file`, `git_diff(revert=true)`, and `run_command` pause for a dark card above the prompt composer. The card shows the action badge, tool name, path or command, a compact unified diff for writes/edits, and **Confirm** / **Deny** / **Remember for this session** controls. Parallel calls queue one at a time; remembered permissions can be reset from the control next to **Re-apply AI setup**.
 - **Completion notifications:** after a tool-using turn finishes while the window is in the background, the app requests attention in the taskbar/dock.
 - **Correct batching for parallel function calls:** all unanswered `ms-function-call-chunk` cards with a response input are collected into one batch. A batch is held back while arguments JSON is streaming. Rust executes calls in parallel; JavaScript fills every response field with the native setter, dispatches `input`/`change`, waits 300 ms, and clicks **one** active Send button. This preserves one response turn and the conversation's `thought_signature`.
 - **Resilient submission:** transient UI failures are retried without re-sending the batch to Rust, so side-effecting tools are never executed twice. Re-created Angular cards (including duplicate identical calls) are recovered in DOM order.
@@ -28,7 +28,7 @@ No browser extension, userscript manager, HTTP proxy, or paid Gemini API key is 
 
 ## Security warning
 
-1. **This application executes model-requested code with your user privileges.** `write_file`, `edit_file`, `manage_file`, and `run_command` can modify files or execute arbitrary commands. Native confirmation is enabled by default, but you can disable it in the launcher. Use the agent only on projects you trust and keep backups/version control.
+1. **This application executes model-requested code with your user privileges.** `write_file`, `edit_file`, `manage_file`, and `run_command` can modify files or execute arbitrary commands. The in-app confirmation card is enabled by default, but you can disable it in the launcher. Use the agent only on projects you trust and keep backups/version control.
 2. **Prompt injection is a real risk.** A repository can contain text that tries to make the model run harmful commands or leak files. The bundled system instructions tell the model to treat repository content as untrusted data, but that is a mitigation, not a guarantee. Do not expose credentials or unrelated private files to the workspace.
 3. **Tool arguments and results are part of the AI Studio chat.** Local execution is local, but anything read into a function result is sent to Google's conversation. Do not use the agent to read secrets into the chat.
 4. **File confinement includes symlink protection.** Symlinks, junctions that escape the root, reserved Windows device names, and traversal are rejected. Hard links and local race conditions are outside this threat model.
@@ -235,7 +235,31 @@ All paths are relative to the canonical workspace root. Results are JSON objects
 
 ### Confirmation flow
 
-When `confirm_destructive` is enabled, tool execution sends a confirmation request to the UI thread and awaits its answer. The event loop displays an `rfd::MessageDialog` (`OkCancel`, warning level); the tool only proceeds on `Ok`. Cancellation returns a structured `ok: false` error to the model, which can adapt. Toggling the setting off in the launcher disables these dialogs for the next launch.
+When `confirm_destructive` is enabled, a destructive tool builds a structured confirmation request before touching the workspace:
+
+```json
+{
+  "id": 1,
+  "tool_name": "edit_file",
+  "action_badge": "EDIT",
+  "summary": "src/main.rs",
+  "details": "Replace one occurrence in 'src/main.rs' (17 character(s) -> 21 character(s)).",
+  "diff_preview": "@@ -10,7 +10,7 @@\n ...\n"
+}
+```
+
+- `write_file` and `edit_file` include `diff_preview`. Existing files use a line-based unified diff (`similar`, 3 lines of context); a new file shows its first 30 added lines with `+` prefixes. Large previews are compacted to 160 lines / 12 KiB, lines are clipped at 500 characters, and the preview ends with `... truncated ...` when clipped. `edit_file` validates its old-text match before asking, so invalid edits fail without a confirmation.
+- `manage_file` uses `DELETE` or `MOVE`, `git_diff(revert=true)` uses `REVERT`, and `run_command` uses `SHELL`; these requests have `summary`, `details`, and no diff preview.
+
+Rust's event loop checks `confirm_destructive` and the in-memory remembered-tool set. If the tool is not remembered, it sends the request to `window.__aistudioAgentBridge.requestConfirm(...)` and awaits a `oneshot` channel. The bridge serializes the queue and shows **one** card at a time directly above the `ms-prompt-box` composer (falling back to a fixed bottom-center card above the prompt when no composer is found).
+
+The card uses the AI Studio dark palette (`#1e1f20` background, `#333537` border, 12 px radius), a copy button for the path/command, a scrollable monospace diff (`max-height: 220px`, deleted lines red, added lines green, `@@` hunk headers muted blue), the note `Write/shell actions modify your local workspace.`, and:
+
+- **Confirm** — approves the call; **Enter** also confirms unless focus is in the main chat prompt.
+- **Deny** — rejects the call with `{ "ok": false, "error": "Action denied by the user" }`; **Escape** also denies.
+- **Remember for this session** — after **Confirm**, remembers the tool by `tool_name` for this window/session. Queued calls for the same tool are auto-approved immediately, and future calls skip the card.
+
+Remembered permissions are never written to `config.json`. They live in the bridge and in `AppState` only, are restored into the card UI through `get_config` after a page reload, are cleared when a new workspace is launched, and disappear when the window closes. A compact **Reset remembered (N)** button appears above **Re-apply AI setup** only while at least one tool is remembered; clicking it clears both the bridge and Rust state.
 
 ### Sandbox details
 
@@ -256,14 +280,17 @@ When `confirm_destructive` is enabled, tool execution sends a confirmation reque
 │    get_state / pick_folder / select /    │                                          │
 │    remove_recent / save_config / launch  │                                          │
 │                                          ▼                                          │
-│  AppState { config, active_tools, launcher_selected, tools_executed, ... }          │
+│  AppState { config, active_tools, launcher_selected, tools_executed,                │
+│              remembered_confirmations, pending_confirmations, ... }                 │
 │  rfd FileDialog ◄── PickFolder event                                                │
-│  rfd MessageDialog ◄── ConfirmAction { message, oneshot } ◄── tool tasks            │
+│  requestConfirm ──EvaluateScript──► bridge (id, badge, summary, details, diff)       │
+│  confirm_result / clear_remembered_confirmations ◄──IPC── resolve oneshots/state    │
 │  window.request_user_attention ◄── TurnCompleted event                              │
 │                                                                                     │
 │  AI Studio WebView (aistudio.google.com)                                            │
-│    bridge.js ──IPC: get_config / tool_batch / turn_completed                        │
-│    receiveConfig ◄── EvaluateScript;  deliver(payload) ◄── EvaluateScript           │
+│    bridge.js ──IPC: get_config / tool_batch / turn_completed / confirm_result       │
+│    receiveConfig / requestConfirm / deliver(payload) ◄── EvaluateScript             │
+│    inline confirmation card queue + session remembered tools + reset control         │
 └─────────────────────────────────────────────────────────────────────────────────────┘
                                       │ tool_batch
                                       ▼
@@ -310,7 +337,28 @@ Rust evaluates `window.__aistudioAgentBridge.deliver(payload)`:
 }
 ```
 
-`{"type":"get_config"}` triggers `receiveConfig(...)`. `{"type":"turn_completed"}` triggers the optional attention request. Batches are capped at 256 calls; every request gets a unique `request_id`. Origin checks require `https` and host exactly `aistudio.google.com`.
+`{"type":"get_config"}` triggers `receiveConfig(...)` and includes the current `remembered_confirmations` array. `{"type":"turn_completed"}` triggers the optional attention request. Batches are capped at 256 calls; every request gets a unique `request_id`. Origin checks require `https` and host exactly `aistudio.google.com`.
+
+For a confirmation, Rust calls:
+
+```js
+window.__aistudioAgentBridge.requestConfirm({
+  id: 7,
+  tool_name: "edit_file",
+  action_badge: "EDIT",
+  summary: "README.md",
+  details: "Replace one occurrence in 'README.md' (17 character(s) -> 21 character(s)).",
+  diff_preview: "@@ -1,3 +1,3 @@\n ...\n"
+});
+```
+
+The card posts back:
+
+```json
+{ "type": "confirm_result", "id": 7, "allow": true, "remember": true }
+```
+
+`allow: false` resolves the tool's confirmation as denied with a structured tool error. `remember: true` with `allow: true` adds the `tool_name` to the session permission set. The reset control posts `{"type":"clear_remembered_confirmations"}`. These messages are accepted only from `https://aistudio.google.com`; the launcher token rule still applies to launcher messages.
 
 ### Bridge state machine
 
@@ -332,7 +380,8 @@ Rust evaluates `window.__aistudioAgentBridge.deliver(payload)`:
 
 - **No tools are called** — confirm the page is actually `https://aistudio.google.com` (the bridge is inactive on other Google hosts), function declarations are present, and the model emitted a function-call card. Check the app console for `[bridge]` lines.
 - **Auto-injection logs missing fields** — open AI Studio's right-hand run-settings panel so the System instructions and Function calling controls are rendered, then press **Re-apply AI setup** or `Ctrl+Shift+I` and inspect the WebView console (`cargo run` is a debug build with devtools available). Google may have renamed a control; update the selectors near the top of `src/bridge.js`.
-- **A confirmation dialog appears for every tool call** — expected with `confirm_destructive` enabled. Turn it off in the launcher if you are working in a disposable workspace.
+- **A confirmation card appears for every tool call** — expected with `confirm_destructive` enabled. Check **Remember for this session** and confirm a tool to auto-approve later calls of that tool, or use **Reset remembered (N)** to clear saved permissions. Turn the setting off in the launcher if you are working in a disposable workspace.
+- **Confirmation card does not appear** — confirm the page is AI Studio, not a sign-in or error page, and check the WebView console for `[aistudio-local-agent]` errors. If `ms-prompt-box` is absent the card falls back to a fixed block above the prompt. Rust logs the request/result as `[agent] Confirmation ...`.
 - **No taskbar/dock notification** — notifications only fire after a tool-using turn, when the window is unfocused and `notify_on_complete` is enabled. Check the app console: `[agent] Turn completed; notification skipped (had_tools=…, notify=…, focused=…)` explains a skipped notification, while `[bridge] turn-completion watcher timed out without observing generation` means Google changed the Stop/Run button UI.
 - **"cannot open project directory"** — the argument must exist and be a directory; `--help` shows usage.
 - **`refusing to follow symlink`** — pass the real file's path inside the workspace.

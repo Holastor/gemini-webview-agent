@@ -20,8 +20,9 @@ use std::{
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use similar::TextDiff;
 use tokio::{io::AsyncReadExt, process::Command, task::JoinHandle, time::timeout};
 
 /// Maximum number of bytes returned by `read_file` when no line range is given.
@@ -46,6 +47,14 @@ const MAX_OUTLINE_ENTRIES: usize = 200;
 const MAX_OUTLINE_SIGNATURE_CHARS: usize = 240;
 /// Heavy/generated directories hidden from `list_dir` and code search.
 const EXCLUDED_DIR_NAMES: [&str; 4] = [".git", "target", "build", "node_modules"];
+/// New-file confirmations show at most this many added lines before truncating.
+const MAX_NEW_FILE_PREVIEW_LINES: usize = 30;
+/// Existing-file diff previews are compacted to this many lines...
+const MAX_DIFF_PREVIEW_LINES: usize = 160;
+/// ...and this many bytes.
+const MAX_DIFF_PREVIEW_BYTES: usize = 12 * 1024;
+/// A single preview line longer than this is clipped.
+const MAX_DIFF_PREVIEW_LINE_CHARS: usize = 500;
 
 #[derive(Debug)]
 enum ToolError {
@@ -148,10 +157,39 @@ struct ManageFileArgs {
     dest_path: Option<String>,
 }
 
+/// Structured confirmation query shown by the AI Studio UI before a
+/// destructive tool call runs.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfirmationRequest {
+    pub tool_name: String,
+    pub action_badge: String,
+    pub summary: String,
+    pub details: String,
+    pub diff_preview: Option<String>,
+}
+
+impl ConfirmationRequest {
+    fn new(
+        tool_name: &str,
+        action_badge: &str,
+        summary: impl Into<String>,
+        details: impl Into<String>,
+        diff_preview: Option<String>,
+    ) -> Self {
+        Self {
+            tool_name: tool_name.to_owned(),
+            action_badge: action_badge.to_owned(),
+            summary: summary.into(),
+            details: details.into(),
+            diff_preview,
+        }
+    }
+}
+
 /// Async callback used to ask the UI (and ultimately the user) to confirm a
 /// destructive tool call. It resolves to true only on explicit approval.
 pub type ConfirmFuture = Pin<Box<dyn Future<Output = bool> + Send + 'static>>;
-pub type ConfirmHandler = Arc<dyn Fn(String) -> ConfirmFuture + Send + Sync + 'static>;
+pub type ConfirmHandler = Arc<dyn Fn(ConfirmationRequest) -> ConfirmFuture + Send + Sync + 'static>;
 
 /// A cheap-to-clone handle to the local workspace tools.
 #[derive(Clone)]
@@ -204,10 +242,10 @@ impl Tools {
             return error_result(format!("unknown tool '{name}'"));
         }
 
-        match self.confirmation_message(name, &arguments) {
-            Ok(Some(message)) => {
-                if let Err(cause) = self.confirm_action(message).await {
-                    eprintln!("[tool] {name} cancelled by the user");
+        match self.confirmation_request(name, &arguments) {
+            Ok(Some(request)) => {
+                if let Err(cause) = self.confirm_action(request).await {
+                    eprintln!("[tool] {name} denied by the user");
                     return error_result(cause.to_string());
                 }
             }
@@ -266,49 +304,129 @@ impl Tools {
         }
     }
 
-    /// Builds the prompt for tools that change files or execute code.
-    fn confirmation_message(
+    /// Builds the structured confirmation query for tools that change files or
+    /// execute code. The AI Studio bridge renders it as an inline card.
+    fn confirmation_request(
         &self,
         name: &str,
         arguments: &Value,
-    ) -> Result<Option<String>, ToolError> {
+    ) -> Result<Option<ConfirmationRequest>, ToolError> {
         if self.confirm.is_none() {
             return Ok(None);
         }
 
-        let message = match name {
+        let request = match name {
             "write_file" => {
                 let args: WriteFileArgs = parse_args(arguments.clone())?;
-                Some(format!(
-                    "Allow the agent to write file '{}' ({} bytes)? Existing content at that path may be overwritten.",
-                    args.file_path,
-                    args.content.len()
+                let target = self.resolve_for_write(&args.file_path)?;
+                let relative = self.relative_display(&target);
+                let existed = target.is_file();
+                let mut details = if existed {
+                    format!(
+                        "Overwrite '{}' with {} new byte(s).",
+                        relative,
+                        args.content.len()
+                    )
+                } else {
+                    format!("Create '{}' with {} byte(s).", relative, args.content.len())
+                };
+                let diff_preview = if existed {
+                    match fs::read_to_string(&target) {
+                        Ok(old_content) => {
+                            let preview = build_unified_diff_preview(&old_content, &args.content);
+                            (!preview.is_empty()).then_some(preview)
+                        }
+                        Err(_cause) => {
+                            details.push_str(
+                                " The existing file is binary or not valid UTF-8; no text diff is available.",
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    Some(build_new_file_preview(&args.content))
+                };
+                Some(ConfirmationRequest::new(
+                    "write_file",
+                    "WRITE",
+                    relative,
+                    details,
+                    diff_preview,
                 ))
             }
             "edit_file" => {
                 let args: EditFileArgs = parse_args(arguments.clone())?;
-                Some(format!(
-                    "Allow the agent to edit file '{}' in place? {} character(s) will be replaced with {} character(s).",
-                    args.file_path,
+                if args.old_text.is_empty() {
+                    return Err(error("old_text must not be empty"));
+                }
+                let file_path = self.resolve_existing(&args.file_path)?;
+                let metadata = fs::metadata(&file_path)
+                    .map_err(|cause| self.io_error("inspect", &file_path, cause))?;
+                if !metadata.is_file() {
+                    return Err(error(format!(
+                        "'{}' is not a regular file",
+                        self.relative_display(&file_path)
+                    )));
+                }
+                let relative = self.relative_display(&file_path);
+                let content = fs::read_to_string(&file_path).map_err(|cause| {
+                    if cause.kind() == io::ErrorKind::InvalidData {
+                        error(format!("'{relative}' is not valid UTF-8 text"))
+                    } else {
+                        self.io_error("read", &file_path, cause)
+                    }
+                })?;
+                if content.contains('\0') {
+                    return Err(error(format!(
+                        "'{relative}' appears to be a binary file (contains NUL bytes)"
+                    )));
+                }
+                let occurrences = content.matches(&args.old_text).count();
+                if occurrences == 0 {
+                    return Err(error("old_text not found in file"));
+                }
+                if occurrences > 1 {
+                    return Err(error(
+                        "old_text matched multiple times; include more surrounding context lines to make it unique",
+                    ));
+                }
+                let updated = content.replacen(&args.old_text, &args.new_text, 1);
+                let preview = build_unified_diff_preview(&content, &updated);
+                let details = format!(
+                    "Replace one occurrence in '{}' ({} character(s) -> {} character(s)).",
+                    relative,
                     args.old_text.chars().count(),
                     args.new_text.chars().count()
+                );
+                Some(ConfirmationRequest::new(
+                    "edit_file",
+                    "EDIT",
+                    relative,
+                    details,
+                    (!preview.is_empty()).then_some(preview),
                 ))
             }
             "manage_file" => {
                 let args: ManageFileArgs = parse_args(arguments.clone())?;
                 match args.action.as_str() {
-                    "delete" => Some(format!(
-                        "Allow the agent to permanently delete '{}'?",
-                        args.source_path
+                    "delete" => Some(ConfirmationRequest::new(
+                        "manage_file",
+                        "DELETE",
+                        args.source_path,
+                        "Permanently delete this file or empty directory.",
+                        None,
                     )),
                     "move" => {
                         let destination = args
                             .dest_path
                             .as_deref()
                             .ok_or_else(|| error("dest_path is required for action 'move'"))?;
-                        Some(format!(
-                            "Allow the agent to move '{}' to '{}'?",
-                            args.source_path, destination
+                        Some(ConfirmationRequest::new(
+                            "manage_file",
+                            "MOVE",
+                            format!("{} -> {}", args.source_path, destination),
+                            "Move this item within the project workspace.",
+                            None,
                         ))
                     }
                     other => {
@@ -325,8 +443,12 @@ impl Tools {
                         .file_path
                         .as_deref()
                         .ok_or_else(|| error("file_path is required when revert is true"))?;
-                    Some(format!(
-                        "Discard all uncommitted changes to '{file_path}' with 'git checkout --'?"
+                    Some(ConfirmationRequest::new(
+                        "git_diff",
+                        "REVERT",
+                        file_path,
+                        "Discard all uncommitted changes with 'git checkout --'.",
+                        None,
                     ))
                 } else {
                     None
@@ -334,17 +456,17 @@ impl Tools {
             }
             _ => None,
         };
-        Ok(message)
+        Ok(request)
     }
 
-    async fn confirm_action(&self, message: String) -> Result<(), ToolError> {
+    async fn confirm_action(&self, request: ConfirmationRequest) -> Result<(), ToolError> {
         let Some(confirm) = &self.confirm else {
             return Ok(());
         };
-        if confirm(message).await {
+        if confirm(request).await {
             Ok(())
         } else {
-            Err(error("Action cancelled by the user"))
+            Err(error("Action denied by the user"))
         }
     }
 
@@ -1357,14 +1479,15 @@ impl Tools {
             Err(cause) => return error_result(cause.to_string()),
         };
 
-        if let Err(cause) = self
-            .confirm_action(format!(
-                "Allow the agent to run this shell command in the project workspace?\n\n{}",
-                clip_dialog_text(&args.command)
-            ))
-            .await
-        {
-            eprintln!("[tool] run_command cancelled by the user");
+        let confirmation = ConfirmationRequest::new(
+            "run_command",
+            "SHELL",
+            clip_dialog_text(&args.command),
+            "Run this shell command in the project workspace?",
+            None,
+        );
+        if let Err(cause) = self.confirm_action(confirmation).await {
+            eprintln!("[tool] run_command denied by the user");
             return error_result(cause.to_string());
         }
 
@@ -1652,6 +1775,59 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 
 fn clip_dialog_text(text: &str) -> String {
     clip_chars(text.trim(), 600)
+}
+
+fn build_unified_diff_preview(old_content: &str, new_content: &str) -> String {
+    let diff = TextDiff::from_lines(old_content, new_content);
+    let mut unified = diff.unified_diff();
+    unified.context_radius(3);
+    unified.missing_newline_hint(false);
+    compact_diff_preview(&unified.to_string())
+}
+
+fn compact_diff_preview(diff: &str) -> String {
+    if diff.is_empty() {
+        return String::new();
+    }
+
+    let mut output = String::new();
+    let mut truncated = false;
+    for (line_count, line) in diff.lines().enumerate() {
+        if line_count >= MAX_DIFF_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
+        let clipped = clip_chars(line, MAX_DIFF_PREVIEW_LINE_CHARS);
+        if output.len() + clipped.len() + 1 > MAX_DIFF_PREVIEW_BYTES {
+            truncated = true;
+            break;
+        }
+        output.push_str(&clipped);
+        output.push('\n');
+    }
+
+    if truncated {
+        output.push_str("... truncated ...\n");
+    }
+    output
+}
+
+fn build_new_file_preview(content: &str) -> String {
+    if content.is_empty() {
+        return "+ (empty file)\n".to_owned();
+    }
+
+    let mut output = String::new();
+    for (index, line) in content.lines().enumerate() {
+        if index >= MAX_NEW_FILE_PREVIEW_LINES {
+            output.push_str("... truncated ...\n");
+            break;
+        }
+        output.push('+');
+        output.push_str(&clip_chars(line, MAX_DIFF_PREVIEW_LINE_CHARS));
+        output.push('\n');
+    }
+    output
 }
 
 fn slash_relative(path: &Path) -> String {
@@ -2680,18 +2856,18 @@ int Box<int>::count() const { return 0; }
     }
 
     #[tokio::test]
-    async fn confirmation_handler_blocks_cancelled_destructive_calls() {
+    async fn confirmation_handler_blocks_denied_destructive_calls() {
         let (_directory, tools) = workspace();
         fs::write(tools.root().join("guard.txt"), "original\n").expect("write guard file");
-        let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let prompts: Arc<Mutex<Vec<ConfirmationRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let allow = Arc::new(AtomicBool::new(false));
         let prompts_for_handler = Arc::clone(&prompts);
         let allow_for_handler = Arc::clone(&allow);
-        let handler: ConfirmHandler = Arc::new(move |message| {
+        let handler: ConfirmHandler = Arc::new(move |request| {
             prompts_for_handler
                 .lock()
                 .expect("prompt lock")
-                .push(message);
+                .push(request);
             let allow = Arc::clone(&allow_for_handler);
             Box::pin(async move { allow.load(Ordering::SeqCst) })
         });
@@ -2710,10 +2886,7 @@ int Box<int>::count() const { return 0; }
             )
             .await;
         assert_eq!(write["ok"], false);
-        assert!(write["error"]
-            .as_str()
-            .expect("error")
-            .contains("cancelled"));
+        assert!(write["error"].as_str().expect("error").contains("denied"));
         assert_eq!(
             fs::read_to_string(tools.root().join("guard.txt")).expect("read unchanged guard"),
             "original\n"
@@ -2751,12 +2924,55 @@ int Box<int>::count() const { return 0; }
         assert!(tools.root().join("guard.txt").is_file());
         assert_eq!(prompts.lock().expect("prompt lock").len(), 5);
         let recorded = prompts.lock().expect("prompt lock").clone();
-        assert!(recorded
+        let write_request = recorded
             .iter()
-            .any(|message| message.contains("git checkout --")));
-        assert!(recorded
+            .find(|request| request.tool_name == "write_file")
+            .expect("write confirmation");
+        assert_eq!(write_request.action_badge, "WRITE");
+        assert_eq!(write_request.summary, "guard.txt");
+        assert!(write_request.details.contains("Overwrite"));
+        let write_diff = write_request
+            .diff_preview
+            .as_deref()
+            .expect("write diff preview");
+        assert!(write_diff.contains("-original"));
+        assert!(write_diff.contains("+overwritten"));
+
+        let edit_request = recorded
             .iter()
-            .any(|message| message.contains("shell command")));
+            .find(|request| request.tool_name == "edit_file")
+            .expect("edit confirmation");
+        assert_eq!(edit_request.action_badge, "EDIT");
+        let edit_diff = edit_request
+            .diff_preview
+            .as_deref()
+            .expect("edit diff preview");
+        assert!(edit_diff.contains("-original"));
+        assert!(edit_diff.contains("+changed"));
+
+        let delete_request = recorded
+            .iter()
+            .find(|request| request.tool_name == "manage_file")
+            .expect("delete confirmation");
+        assert_eq!(delete_request.action_badge, "DELETE");
+        assert_eq!(delete_request.diff_preview, None);
+
+        let revert_request = recorded
+            .iter()
+            .find(|request| request.tool_name == "git_diff")
+            .expect("revert confirmation");
+        assert_eq!(revert_request.action_badge, "REVERT");
+        assert!(revert_request.details.contains("git checkout --"));
+        assert_eq!(revert_request.diff_preview, None);
+
+        let shell_request = recorded
+            .iter()
+            .find(|request| request.tool_name == "run_command")
+            .expect("shell confirmation");
+        assert_eq!(shell_request.action_badge, "SHELL");
+        assert!(shell_request.summary.contains("echo should-not-run"));
+        assert!(shell_request.details.contains("shell command"));
+        assert_eq!(shell_request.diff_preview, None);
 
         allow.store(true, Ordering::SeqCst);
         let allowed = confirmed
@@ -2770,6 +2986,43 @@ int Box<int>::count() const { return 0; }
             fs::read_to_string(tools.root().join("guard.txt")).expect("read confirmed file"),
             "confirmed\n"
         );
+    }
+
+    #[test]
+    fn diff_previews_are_compact_and_truncated() {
+        let old = (1..=10)
+            .map(|index| format!("line-{index}\n"))
+            .collect::<String>();
+        let new = old.replace("line-5\n", "changed-5\n");
+        let diff = build_unified_diff_preview(&old, &new);
+        assert!(diff.contains("@@"));
+        assert!(diff.contains("-line-5"));
+        assert!(diff.contains("+changed-5"));
+        assert!(diff.contains(" line-4"));
+        assert!(diff.contains(" line-6"));
+        assert!(!diff.contains("... truncated ..."));
+
+        let old_large = (1..=300)
+            .map(|index| format!("old-{index}\n"))
+            .collect::<String>();
+        let new_large = (1..=300)
+            .map(|index| format!("new-{index}\n"))
+            .collect::<String>();
+        let large_diff = build_unified_diff_preview(&old_large, &new_large);
+        assert!(large_diff.ends_with("... truncated ...\n"));
+        assert_eq!(large_diff.lines().count(), MAX_DIFF_PREVIEW_LINES + 1);
+
+        let new_file = (1..=40)
+            .map(|index| format!("new line {index}\n"))
+            .collect::<String>();
+        let preview = build_new_file_preview(&new_file);
+        let preview_lines = preview.lines().collect::<Vec<_>>();
+        assert_eq!(preview_lines.len(), MAX_NEW_FILE_PREVIEW_LINES + 1);
+        assert_eq!(preview_lines[0], "+new line 1");
+        assert_eq!(preview_lines[29], "+new line 30");
+        assert_eq!(preview_lines[30], "... truncated ...");
+        assert_eq!(build_new_file_preview("one\ntwo\n"), "+one\n+two\n");
+        assert_eq!(build_new_file_preview(""), "+ (empty file)\n");
     }
 
     #[cfg(windows)]

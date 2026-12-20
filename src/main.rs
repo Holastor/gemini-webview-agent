@@ -3,8 +3,9 @@
 //! The UI thread owns the `tao` window and `wry` WebView. IPC messages arrive
 //! synchronously on that thread. Tool batches are handed to Tokio; results and
 //! launcher UI updates return through an `EventLoopProxy`, so JavaScript is only
-//! evaluated on the thread that owns the WebView. Native dialogs (folder picker
-//! and destructive-action confirmation) are also shown from that thread.
+//! evaluated on the thread that owns the WebView. Destructive-action
+//! confirmations are rendered inside AI Studio and answered asynchronously over
+//! IPC; the native folder picker is the only remaining native dialog.
 
 #![deny(unsafe_code)]
 
@@ -12,7 +13,7 @@ mod config;
 mod tools;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     error::Error,
     ffi::OsString,
@@ -23,7 +24,7 @@ use std::{
 };
 
 use config::{Config, CONFIG_FILE_NAME};
-use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::FileDialog;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tao::{
@@ -33,7 +34,7 @@ use tao::{
     window::{UserAttentionType, WindowBuilder},
 };
 use tokio::{runtime::Handle, sync::oneshot, task::JoinSet};
-use tools::{ConfirmHandler, Tools};
+use tools::{ConfirmHandler, ConfirmationRequest, Tools};
 use wry::{WebContext, WebViewBuilder};
 
 const APP_TITLE: &str = "AI Studio Local Agent";
@@ -59,8 +60,8 @@ enum UserEvent {
     EvaluateScript(String),
     OpenAiStudio,
     PickFolder,
-    ConfirmAction {
-        message: String,
+    ConfirmRequest {
+        request: ConfirmationRequest,
         respond_to: oneshot::Sender<bool>,
     },
     TurnCompleted,
@@ -98,6 +99,11 @@ struct Cli {
     project: Option<OsString>,
 }
 
+struct PendingConfirmation {
+    tool_name: String,
+    respond_to: oneshot::Sender<bool>,
+}
+
 struct AppState {
     config: Config,
     config_path: PathBuf,
@@ -107,6 +113,9 @@ struct AppState {
     launcher_selected: Option<PathBuf>,
     launcher_token: String,
     tools_executed: bool,
+    remembered_confirmations: HashSet<String>,
+    pending_confirmations: HashMap<u64, PendingConfirmation>,
+    next_confirmation_id: u64,
 }
 
 fn empty_arguments() -> Value {
@@ -205,6 +214,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         launcher_selected,
         launcher_token,
         tools_executed: false,
+        remembered_confirmations: HashSet::new(),
+        pending_confirmations: HashMap::new(),
+        next_confirmation_id: 0,
     }));
 
     {
@@ -314,20 +326,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 UserEvent::PickFolder => {
                     handle_pick_folder(&state, &loop_proxy);
                 }
-                UserEvent::ConfirmAction {
-                    message,
+                UserEvent::ConfirmRequest {
+                    request,
                     respond_to,
                 } => {
-                    let approved = MessageDialog::new()
-                        .set_title("Confirm action")
-                        .set_description(message)
-                        .set_buttons(MessageButtons::OkCancel)
-                        .set_level(MessageLevel::Warning)
-                        .show()
-                        == MessageDialogResult::Ok;
-                    if respond_to.send(approved).is_err() {
-                        eprintln!("[agent] confirmation receiver was already closed");
-                    }
+                    handle_confirm_request(&state, &webview, request, respond_to);
                 }
                 UserEvent::TurnCompleted => {
                     let (had_tools, notify) = {
@@ -413,12 +416,12 @@ fn lock_state(state: &Arc<Mutex<AppState>>) -> MutexGuard<'_, AppState> {
 
 fn make_confirm_handler(proxy: EventLoopProxy<UserEvent>) -> ConfirmHandler {
     let proxy = Arc::new(Mutex::new(proxy));
-    Arc::new(move |message| {
+    Arc::new(move |request| {
         let (sender, receiver) = oneshot::channel();
         let delivered = match proxy.lock() {
             Ok(guard) => guard
-                .send_event(UserEvent::ConfirmAction {
-                    message,
+                .send_event(UserEvent::ConfirmRequest {
+                    request,
                     respond_to: sender,
                 })
                 .is_ok(),
@@ -431,6 +434,110 @@ fn make_confirm_handler(proxy: EventLoopProxy<UserEvent>) -> ConfirmHandler {
             receiver.await.unwrap_or(false)
         })
     })
+}
+
+fn handle_confirm_request(
+    state: &Arc<Mutex<AppState>>,
+    webview: &wry::WebView,
+    request: ConfirmationRequest,
+    respond_to: oneshot::Sender<bool>,
+) {
+    let (id, payload) = {
+        let mut app = lock_state(state);
+        if !app.config.confirm_destructive
+            || app.remembered_confirmations.contains(&request.tool_name)
+        {
+            drop(app);
+            if respond_to.send(true).is_err() {
+                eprintln!("[agent] confirmation receiver was already closed");
+            }
+            return;
+        }
+
+        app.next_confirmation_id = app.next_confirmation_id.wrapping_add(1);
+        if app.next_confirmation_id == 0 {
+            app.next_confirmation_id = 1;
+        }
+        let id = app.next_confirmation_id;
+        let tool_name = request.tool_name.clone();
+        let payload = json!({
+            "id": id,
+            "tool_name": request.tool_name,
+            "action_badge": request.action_badge,
+            "summary": request.summary,
+            "details": request.details,
+            "diff_preview": request.diff_preview,
+        });
+        app.pending_confirmations.insert(
+            id,
+            PendingConfirmation {
+                tool_name,
+                respond_to,
+            },
+        );
+        (id, payload)
+    };
+
+    if let Err(cause) = evaluate_call(webview, BRIDGE_OBJECT, "requestConfirm", &payload) {
+        eprintln!("[agent] could not show the in-app confirmation card: {cause}");
+        let pending = lock_state(state).pending_confirmations.remove(&id);
+        if let Some(pending) = pending {
+            let _ = pending.respond_to.send(false);
+        }
+    }
+}
+
+fn handle_confirm_result(value: &Value, state: &Arc<Mutex<AppState>>) {
+    let Some(id) = value.get("id").and_then(Value::as_u64) else {
+        eprintln!("[bridge] ignoring confirm_result without a numeric id");
+        return;
+    };
+    let allow = value.get("allow").and_then(Value::as_bool).unwrap_or(false);
+    let remember = value
+        .get("remember")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (pending, first_time_remembered) = {
+        let mut app = lock_state(state);
+        let Some(pending) = app.pending_confirmations.remove(&id) else {
+            eprintln!("[bridge] ignoring confirm_result for unknown confirmation id {id}");
+            return;
+        };
+        let first_time_remembered = allow
+            && remember
+            && app
+                .remembered_confirmations
+                .insert(pending.tool_name.clone());
+        (pending, first_time_remembered)
+    };
+
+    if pending.respond_to.send(allow).is_err() {
+        eprintln!("[agent] confirmation receiver for id {id} was already closed");
+    }
+
+    if allow && remember {
+        println!(
+            "[agent] Confirmation approved and '{}' remembered for this session{}",
+            pending.tool_name,
+            if first_time_remembered {
+                ""
+            } else {
+                " (already remembered)"
+            }
+        );
+    } else if allow {
+        println!("[agent] Confirmation approved for '{}'", pending.tool_name);
+    } else {
+        println!("[agent] Confirmation denied for '{}'", pending.tool_name);
+    }
+}
+
+fn reset_confirmation_session(app: &mut AppState) {
+    app.remembered_confirmations.clear();
+    for (_, pending) in app.pending_confirmations.drain() {
+        let _ = pending.respond_to.send(false);
+    }
 }
 
 fn build_tools(root: PathBuf, config: &Config, confirm_handler: &ConfirmHandler) -> Tools {
@@ -480,6 +587,14 @@ fn handle_ipc_message(
 
     match kind {
         "get_config" => handle_get_config(state, proxy),
+        "confirm_result" => handle_confirm_result(&value, state),
+        "clear_remembered_confirmations" => {
+            let mut app = lock_state(state);
+            if !app.remembered_confirmations.is_empty() {
+                app.remembered_confirmations.clear();
+                println!("[agent] Cleared remembered confirmation permissions");
+            }
+        }
         "turn_completed" => {
             if proxy.send_event(UserEvent::TurnCompleted).is_err() {
                 eprintln!("[bridge] event loop is closed; dropping turn_completed");
@@ -503,16 +618,24 @@ fn launcher_token_matches(state: &Arc<Mutex<AppState>>, value: &Value) -> bool {
 fn handle_get_config(state: &Arc<Mutex<AppState>>, proxy: &EventLoopProxy<UserEvent>) {
     let payload = {
         let app = lock_state(state);
-        bridge_config_payload(&app.config)
+        bridge_config_payload(&app)
     };
     send_script(proxy, BRIDGE_OBJECT, "receiveConfig", &payload);
 }
 
-fn bridge_config_payload(config: &Config) -> Value {
+fn bridge_config_payload(app: &AppState) -> Value {
+    let config = &app.config;
+    let mut remembered = app
+        .remembered_confirmations
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    remembered.sort();
     json!({
         "auto_inject_setup": config.auto_inject_setup,
         "system_instructions": config.system_instructions,
         "function_declarations_json": config.function_declarations_json,
+        "remembered_confirmations": remembered,
     })
 }
 
@@ -641,6 +764,7 @@ fn handle_launcher_message(
                                                 &next_config,
                                                 confirm_handler,
                                             );
+                                            reset_confirmation_session(&mut app);
                                             app.config = next_config;
                                             app.active_tools = Some(tools);
                                             app.active_workspace = Some(root.clone());
@@ -1153,6 +1277,21 @@ mod tests {
             call_method_script(LAUNCHER_OBJECT, "receiveState", &json!({"ok": true}))
                 .expect("build launcher script");
         assert!(launcher_script.contains("target.receiveState("));
+
+        let confirm_script = call_method_script(
+            BRIDGE_OBJECT,
+            "requestConfirm",
+            &json!({
+                "id": 1,
+                "tool_name": "edit_file",
+                "action_badge": "EDIT",
+                "summary": "src/main.rs",
+                "details": "Replace one occurrence",
+                "diff_preview": "@@ -1 +1 @@\n-a\n+b\n"
+            }),
+        )
+        .expect("build confirmation script");
+        assert!(confirm_script.contains("target.requestConfirm("));
     }
 
     #[test]
