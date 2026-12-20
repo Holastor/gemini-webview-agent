@@ -1,0 +1,88 @@
+[
+  {
+    "name": "list_dir",
+    "description": "List files and directories at a path relative to the project workspace. Pass an empty string or '.' for the workspace root. When listing a directory, entries named .git, target, build, and node_modules are omitted; passing one of those directories explicitly as path still inspects it. Entries are sorted with directories first and are capped at 1000 entries.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Relative path of the directory to list. Use '' or '.' to list the workspace root."
+        }
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "read_file",
+    "description": "Read a UTF-8 text file inside the workspace. Without start_line and end_line, a file larger than 100 KiB is truncated to at most its first 100 KiB with a warning. With a line range, returns only the requested 1-based inclusive lines; ranged reads use '\\n' line endings. Binary files are rejected.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Relative path of the file to read."
+        },
+        "start_line": {
+          "type": "integer",
+          "description": "Optional first line to return (1-based, inclusive)."
+        },
+        "end_line": {
+          "type": "integer",
+          "description": "Optional last line to return (1-based, inclusive)."
+        }
+      },
+      "required": ["file_path"]
+    }
+  },
+  {
+    "name": "write_file",
+    "description": "Create or overwrite a UTF-8 text file inside the workspace. Missing parent directories are created. The write is logged to the local console before it happens. The entire file is replaced by content, so always provide the complete desired file contents.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Relative path of the file to create or overwrite."
+        },
+        "content": {
+          "type": "string",
+          "description": "Complete new contents of the file."
+        }
+      },
+      "required": ["file_path", "content"]
+    }
+  },
+  {
+    "name": "search_code",
+    "description": "Search workspace files line by line using a Rust regular expression. Plain substrings are valid regexes; escape regex metacharacters for a literal search. Respects .gitignore, skips hidden files, ignores binary files and files larger than 10 MiB, and returns at most 50 matches. During directory traversal it skips .git, target, build, and node_modules; naming one of those directories directly as subpath searches it. Each match contains path, 1-based line number, and the matching line (clipped to 500 characters). limit_reached is true only when at least one additional match exists beyond the 50 returned.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Regular expression (or plain substring) to search for on each line."
+        },
+        "subpath": {
+          "type": "string",
+          "description": "Optional relative file or directory to restrict the search to. Defaults to the workspace root."
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "run_command",
+    "description": "Execute a non-interactive shell command in the project workspace root (cmd.exe /D /S /C on Windows, sh -c on Unix), for example a build or test command. The command times out after 60 seconds, and a timed-out process tree is terminated. stdout and stderr each keep only their last 15 KiB, with truncation flags. Returns exit_code, stdout, stderr, timed_out, success, stdout_truncated, and stderr_truncated. A nonzero exit code is reported as success=false; a timeout additionally yields ok=false plus a message. Check exit_code and success before assuming the command worked.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "Shell command line to run in the workspace root."
+        }
+      },
+      "required": ["command"]
+    }
+  }
+]

@@ -1,0 +1,27 @@
+[package]
+name = "aistudio-local-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Native desktop wrapper that turns Google AI Studio into a local coding agent with browser-free function calling"
+license = "MIT"
+repository = "https://github.com/Holastor/gemini-webview-agent"
+
+[dependencies]
+# Native window and WebView. The default features provide WebView2 on Windows,
+# WKWebView on macOS, and WebKitGTK (including the GTK builder) on Linux.
+tao = "0.38.0"
+wry = "0.58.2"
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "io-util"] }
+ignore = "0.4.35"
+regex = "1.13"
+
+[target.'cfg(unix)'.dependencies]
+# Used only to signal the dedicated process group of a timed-out run_command.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
