@@ -617,6 +617,8 @@ class FakeUiElement {
     this.focusCount = 0;
     this.clicks = 0;
     this.id = options.id || '';
+    this.className = options.className || '';
+    this.parentElement = null;
     this.title = options.title || '';
     this.type = options.type || '';
     this.style = {};
@@ -666,7 +668,27 @@ class FakeUiElement {
   }
 
   appendChild(child) {
+    if (!child) return child;
     this.children.push(child);
+    child.parentElement = this;
+    if (child.isConnected === false) child.isConnected = true;
+    return child;
+  }
+
+  insertBefore(child, reference) {
+    if (!child) return child;
+    const index = this.children.indexOf(reference);
+    if (index >= 0) this.children.splice(index, 0, child);
+    else this.children.push(child);
+    child.parentElement = this;
+    if (child.isConnected === false) child.isConnected = true;
+    return child;
+  }
+
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+    if (child) child.parentElement = null;
     return child;
   }
 
@@ -687,6 +709,9 @@ class FakeUiElement {
   }
 
   remove() {
+    if (this.parentElement && typeof this.parentElement.removeChild === 'function') {
+      this.parentElement.removeChild(this);
+    }
     this.isConnected = false;
   }
 }
@@ -1070,4 +1095,400 @@ test('auto-injection opens and closes the card-based System instructions editor'
   assert.equal(harness.systemDialog.isConnected, false);
   assert.ok(harness.systemTextarea.events.includes('input'));
   assert.ok(harness.systemTextarea.events.includes('change'));
+});
+
+// ---------------------------------------------------------------------------
+// In-app confirmation harness
+// ---------------------------------------------------------------------------
+
+function createConfirmationHarness(options = {}) {
+  const messages = [];
+  const logs = [];
+  const warnings = [];
+  const intervals = [];
+  const copiedTexts = [];
+  let uuidSequence = 0;
+
+  const body = new FakeUiElement('body');
+  const head = new FakeUiElement('head');
+  const composerParent = new FakeUiElement('div');
+  const composer = new FakeUiElement('ms-prompt-box');
+  const prompt = new FakeTextArea({
+    attrs: { 'aria-label': 'Enter a prompt' },
+  });
+  composer.appendChild(prompt);
+  composerParent.appendChild(composer);
+  body.appendChild(composerParent);
+
+  const document = new FakeUiElement('document', {
+    childQuery: (selector) => {
+      if (selector === 'textarea[aria-label="Enter a prompt"]') return [prompt];
+      if (selector === 'ms-prompt-box') {
+        return options.withComposer === false ? [] : [composer];
+      }
+      if (selector === 'ms-chat-turn, .chat-turn-container') return [];
+      if (GENERATING_SELECTORS.has(selector)) return [];
+      return [];
+    },
+  });
+  document.title = 'Google AI Studio';
+  document.readyState = 'complete';
+  document.head = head;
+  document.body = body;
+  document.activeElement = null;
+
+  function findElementById(root, id) {
+    if (!root || root.isConnected === false) return null;
+    if (root.id === id) return root;
+    for (const child of root.children || []) {
+      const found = findElementById(child, id);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  document.getElementById = (id) =>
+    findElementById(head, id) || findElementById(body, id);
+  document.createElement = (tagName) =>
+    tagName === 'textarea' ? new FakeTextArea({}) : new FakeUiElement(tagName);
+
+  const locationObject = {
+    protocol: 'https:',
+    hostname: 'aistudio.google.com',
+    origin: 'https://aistudio.google.com',
+    pathname: '/prompts/new_chat',
+  };
+  const windowObject = {
+    HTMLInputElement: FakeInput,
+    HTMLTextAreaElement: FakeTextArea,
+    document,
+    location: locationObject,
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          copiedTexts.push(String(text));
+        },
+      },
+    },
+    crypto: {
+      randomUUID: () =>
+        `00000000-0000-4000-8000-${String(++uuidSequence).padStart(12, '0')}`,
+    },
+    ipc: {
+      postMessage: (text) => {
+        messages.push(JSON.parse(text));
+      },
+    },
+    getComputedStyle: () => ({ display: 'inline-block', visibility: 'visible' }),
+  };
+  windowObject.top = windowObject;
+
+  const context = vm.createContext({
+    window: windowObject,
+    location: locationObject,
+    document,
+    console: {
+      log: (...args) => logs.push(args),
+      warn: (...args) => warnings.push(args),
+    },
+    setInterval: (callback, milliseconds) => {
+      intervals.push({ callback, milliseconds });
+      return intervals.length;
+    },
+    setTimeout: (callback, milliseconds) => {
+      const handle = setTimeout(callback, milliseconds);
+      if (handle && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
+    clearTimeout,
+    Event: FakeEvent,
+  });
+
+  vm.runInContext(bridgeSource, context, { filename: 'bridge.js' });
+  const startupMessages = messages.splice(0);
+
+  function dispatchKey(key, extra = {}) {
+    const event = {
+      type: 'keydown',
+      key,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      repeat: false,
+      target: document.activeElement || body,
+      defaultPrevented: false,
+      propagationStopped: false,
+      immediatePropagationStopped: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        this.propagationStopped = true;
+      },
+      stopImmediatePropagation() {
+        this.immediatePropagationStopped = true;
+      },
+      ...extra,
+    };
+    for (const handler of [...(document.listeners.keydown || [])]) {
+      handler(event);
+      if (event.immediatePropagationStopped) break;
+    }
+    return event;
+  }
+
+  return {
+    windowObject,
+    document,
+    bridge: windowObject.__aistudioAgentBridge,
+    messages,
+    startupMessages,
+    logs,
+    warnings,
+    intervals,
+    prompt,
+    composer,
+    composerParent,
+    copiedTexts,
+    dispatchKey,
+    configure(overrides = {}) {
+      windowObject.__aistudioAgentBridge.receiveConfig({
+        auto_inject_setup: false,
+        system_instructions: '',
+        function_declarations_json: '',
+        ...overrides,
+      });
+    },
+  };
+}
+
+function confirmationRequest(id, toolName, overrides = {}) {
+  return {
+    id,
+    tool_name: toolName,
+    action_badge: toolName === 'edit_file' ? 'EDIT' : 'WRITE',
+    summary: toolName === 'edit_file' ? 'src/app.js' : 'src/new.js',
+    details: 'Confirmation requested by the local agent.',
+    diff_preview: null,
+    ...overrides,
+  };
+}
+
+test('confirmation card renders the diff above the prompt composer', async () => {
+  const harness = createConfirmationHarness();
+  harness.configure();
+  harness.bridge.requestConfirm(
+    confirmationRequest(1, 'edit_file', {
+      summary: 'src/app.js',
+      diff_preview:
+        '@@ -1,3 +1,3 @@\n context\n-old line\n+new line\n... truncated ...\n',
+    })
+  );
+
+  const host = harness.document.getElementById('aistudio-agent-confirm-host');
+  assert.ok(host, 'confirmation host must be mounted');
+  assert.equal(host.parentElement, harness.composerParent);
+  assert.equal(
+    harness.composerParent.children.indexOf(host) + 1,
+    harness.composerParent.children.indexOf(harness.composer),
+    'card host must sit directly above the prompt composer'
+  );
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-badge').textContent,
+    'EDIT'
+  );
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-tool').textContent,
+    'edit_file'
+  );
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-summary').textContent,
+    'src/app.js'
+  );
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-note').textContent,
+    'Write/shell actions modify your local workspace.'
+  );
+
+  const diff = harness.document.getElementById('aistudio-agent-confirm-diff');
+  assert.ok(diff, 'diff preview must be rendered');
+  assert.equal(diff.children.length, 5);
+  assert.match(diff.children[0].className, /diff-hunk/);
+  assert.equal(diff.children[1].className, 'aistudio-agent-confirm-diff-line');
+  assert.match(diff.children[2].className, /diff-del/);
+  assert.match(diff.children[3].className, /diff-add/);
+  assert.match(diff.children[4].className, /diff-meta/);
+  assert.equal(diff.children[2].textContent, '-old line');
+  assert.equal(diff.children[3].textContent, '+new line');
+
+  const style = harness.document.getElementById('aistudio-agent-confirm-style').textContent;
+  for (const needle of [
+    '#1e1f20',
+    '#333537',
+    'border-radius: 12px',
+    'max-height: 220px',
+    'overflow-y: auto',
+    'rgba(244, 67, 54, 0.16)',
+    '#f28b82',
+    'rgba(76, 175, 80, 0.16)',
+    '#81c995',
+    '#8ab4f8',
+  ]) {
+    assert.ok(style.includes(needle), `confirmation style must include ${needle}`);
+  }
+
+  harness.document.getElementById('aistudio-agent-confirm-copy').click();
+  await waitFor(() => harness.copiedTexts.length === 1);
+  assert.equal(harness.copiedTexts[0], 'src/app.js');
+});
+
+test('confirmation queue handles Confirm, Deny, Remember, and reset', () => {
+  const harness = createConfirmationHarness();
+  harness.configure();
+  harness.bridge.requestConfirm(confirmationRequest(1, 'edit_file'));
+  harness.bridge.requestConfirm(confirmationRequest(2, 'edit_file'));
+  harness.bridge.requestConfirm(confirmationRequest(3, 'write_file'));
+
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-tool').textContent,
+    'edit_file'
+  );
+  const remember = harness.document.getElementById('aistudio-agent-confirm-remember');
+  remember.checked = true;
+  harness.document.getElementById('aistudio-agent-confirm-accept').click();
+
+  let results = harness.messages.filter((message) => message.type === 'confirm_result');
+  assert.deepEqual(
+    results.map(({ id, allow, remember: remembered }) => ({ id, allow, remembered })),
+    [
+      { id: 1, allow: true, remembered: true },
+      { id: 2, allow: true, remembered: true },
+    ],
+    'remembering edit_file must auto-approve queued edit_file calls only'
+  );
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-tool').textContent,
+    'write_file'
+  );
+
+  const resetButton = harness.document.getElementById('aistudio-agent-reset-remembered');
+  assert.equal(resetButton.style.display, 'inline-flex');
+  assert.equal(resetButton.textContent, 'Reset remembered (1)');
+
+  harness.bridge.requestConfirm(confirmationRequest(4, 'edit_file'));
+  results = harness.messages.filter((message) => message.type === 'confirm_result');
+  assert.deepEqual(
+    results.map(({ id, allow, remember: remembered }) => ({ id, allow, remembered })),
+    [
+      { id: 1, allow: true, remembered: true },
+      { id: 2, allow: true, remembered: true },
+      { id: 4, allow: true, remembered: true },
+    ],
+    'future edit_file calls must be auto-approved while remembered'
+  );
+  assert.equal(
+    harness.document.getElementById('aistudio-agent-confirm-tool').textContent,
+    'write_file'
+  );
+
+  harness.document.getElementById('aistudio-agent-confirm-deny').click();
+  results = harness.messages.filter((message) => message.type === 'confirm_result');
+  assert.deepEqual(results.at(-1), {
+    type: 'confirm_result',
+    id: 3,
+    allow: false,
+    remember: false,
+  });
+  assert.equal(harness.document.getElementById('aistudio-agent-confirm-card'), null);
+
+  resetButton.click();
+  assert.ok(
+    harness.messages.some((message) => message.type === 'clear_remembered_confirmations')
+  );
+  assert.equal(resetButton.style.display, 'none');
+
+  harness.bridge.requestConfirm(confirmationRequest(5, 'edit_file'));
+  assert.ok(harness.document.getElementById('aistudio-agent-confirm-card'));
+  harness.document.getElementById('aistudio-agent-confirm-accept').click();
+  results = harness.messages.filter((message) => message.type === 'confirm_result');
+  assert.deepEqual(results.at(-1), {
+    type: 'confirm_result',
+    id: 5,
+    allow: true,
+    remember: false,
+  });
+  assert.equal(harness.document.getElementById('aistudio-agent-confirm-card'), null);
+});
+
+test('confirmation keyboard shortcuts respect prompt focus and Escape', () => {
+  const harness = createConfirmationHarness();
+  harness.configure();
+  harness.bridge.requestConfirm(confirmationRequest(10, 'edit_file'));
+
+  harness.document.activeElement = harness.prompt;
+  harness.dispatchKey('Enter');
+  assert.equal(
+    harness.messages.some((message) => message.type === 'confirm_result'),
+    false,
+    'Enter in the chat prompt must not confirm a destructive action'
+  );
+  assert.ok(harness.document.getElementById('aistudio-agent-confirm-card'));
+
+  harness.document.activeElement = harness.document.body;
+  harness.dispatchKey('Enter');
+  let results = harness.messages.filter((message) => message.type === 'confirm_result');
+  assert.deepEqual(results, [
+    { type: 'confirm_result', id: 10, allow: true, remember: false },
+  ]);
+  assert.equal(harness.document.getElementById('aistudio-agent-confirm-card'), null);
+
+  harness.bridge.requestConfirm(confirmationRequest(11, 'write_file'));
+  harness.document.activeElement = harness.prompt;
+  harness.dispatchKey('Escape');
+  results = harness.messages.filter((message) => message.type === 'confirm_result');
+  assert.deepEqual(results.at(-1), {
+    type: 'confirm_result',
+    id: 11,
+    allow: false,
+    remember: false,
+  });
+  assert.equal(harness.document.getElementById('aistudio-agent-confirm-card'), null);
+});
+
+test('remembered confirmations are restored from Rust config and can be cleared', () => {
+  const harness = createConfirmationHarness();
+  harness.configure({ remembered_confirmations: ['edit_file'] });
+
+  const resetButton = harness.document.getElementById('aistudio-agent-reset-remembered');
+  assert.equal(resetButton.style.display, 'inline-flex');
+  assert.equal(resetButton.textContent, 'Reset remembered (1)');
+
+  harness.bridge.requestConfirm(confirmationRequest(20, 'edit_file'));
+  assert.equal(harness.document.getElementById('aistudio-agent-confirm-card'), null);
+  assert.deepEqual(
+    harness.messages.filter((message) => message.type === 'confirm_result'),
+    [{ type: 'confirm_result', id: 20, allow: true, remember: true }]
+  );
+
+  resetButton.click();
+  assert.ok(
+    harness.messages.some((message) => message.type === 'clear_remembered_confirmations')
+  );
+  harness.bridge.requestConfirm(confirmationRequest(21, 'edit_file'));
+  assert.ok(harness.document.getElementById('aistudio-agent-confirm-card'));
+});
+
+test('confirmation card falls back to a floating block without a prompt composer', () => {
+  const harness = createConfirmationHarness({ withComposer: false });
+  harness.configure();
+  harness.bridge.requestConfirm(confirmationRequest(30, 'write_file'));
+
+  const host = harness.document.getElementById('aistudio-agent-confirm-host');
+  assert.ok(host);
+  assert.equal(host.parentElement, harness.document.body);
+  assert.match(host.className, /aistudio-agent-confirm-host-floating/);
+  assert.equal(host.style.position, 'fixed');
+  assert.ok(harness.document.getElementById('aistudio-agent-confirm-card'));
 });
