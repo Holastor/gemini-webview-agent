@@ -253,6 +253,11 @@
     const pendingCards = collectPendingCards();
     if (pendingCards.length === 0) return;
 
+    if (isGenerating()) {
+      noteWaiting('still-generating', 'model is still streaming this turn');
+      return;
+    }
+
     const entries = [];
     for (const card of pendingCards) {
       const name = readFunctionName(card);
